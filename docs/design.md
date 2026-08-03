@@ -342,7 +342,7 @@ type InstanceLogger interface {
 ```
 internal/
   domain/       App/Job/Instance + 9 态状态常量 + Executor/DispatchBody/SystemMetrics
-  repository/   GORM 仓储(App/Job/Instance + OpenDatabase + 终态守护)
+  repository/   GORM 仓储(App/Job/Instance + OpenDatabase + goose 版本化迁移 migrations/ + 终态守护)
   instancelog/  实例日志:文件 + per-instance 锁 + 按 root 聚合 + 按 mtime 清理
   workerreg/    worker 心跳注册表(按 AppID)+ PickFull(tag 匹配 + score 择优)
   schedtime/    cron 解析 + 按 ScheduleKind 推算 next_run

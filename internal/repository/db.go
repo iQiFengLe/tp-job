@@ -17,8 +17,8 @@ import (
 )
 
 // OpenDatabase 按配置打开数据库(sqlite 或 mysql)并返回 *gorm.DB,不迁移表结构
-// (AutoMigrate 由 FromDB 完成)。sqlite 走 WAL + 单写者连接池,保证调度器高并发下
-// 不频繁 "database is locked";mysql 设连接池上限。
+// (goose 版本化迁移由 FromDB → migrateUp 完成,见 migrate.go)。sqlite 走 WAL + 单写者
+// 连接池,保证调度器高并发下不频繁 "database is locked";mysql 设连接池上限。
 func OpenDatabase(cfg config.Database) (*gorm.DB, error) {
 	gormCfg := &gorm.Config{
 		Logger: logger.New(

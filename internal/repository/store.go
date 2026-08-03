@@ -5,28 +5,26 @@
 package repository
 
 import (
-	"fmt"
-
 	"gorm.io/gorm"
-
-	"tp-job/internal/domain"
 )
 
 // Store domain 仓储聚合。
 type Store struct {
-	DB       *gorm.DB
-	Driver   string // 数据库驱动类型(sqlite/postgres/mysql),用于 health 接口展示
-	App      AppStore
-	Job      JobStore
-	Instance InstanceStore
-	Callback CallbackStore
+	DB        *gorm.DB
+	Driver    string // 数据库驱动类型(sqlite/mysql),用于 health 接口展示
+	App       AppStore
+	Job       JobStore
+	Instance  InstanceStore
+	Callback  CallbackStore
 	AdminUser AdminUserStore
 }
 
-// FromDB 基于已打开的 gorm.DB 构建仓储,并 AutoMigrate domain 表(app/job/job_instance)。
+// FromDB 基于已打开的 gorm.DB 构建仓储,并执行 goose 版本化迁移(建表 / 接管既有库 /
+// 增量升级,见 migrate.go)。替代旧的 AutoMigrate——后者只能加列,无法改/删列或改索引,
+// 是生产 schema 演进的隐患。
 func FromDB(db *gorm.DB) (*Store, error) {
-	if err := db.AutoMigrate(&domain.App{}, &domain.Job{}, &domain.Instance{}, &domain.Callback{}, &domain.AdminUser{}); err != nil {
-		return nil, fmt.Errorf("domain auto migrate: %w", err)
+	if err := migrateUp(db); err != nil {
+		return nil, err
 	}
 	s := &Store{DB: db}
 	s.App = AppStore{db: db}
