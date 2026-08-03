@@ -456,6 +456,114 @@ func TestGoTrackRecoversAndRestarts(t *testing.T) {
 	sch.Wait()
 }
 
+// TestReaperQueueWaitTimeout 验证 queued 排队等待超 MaxWaitSeconds → skipped(终态,不重试)。
+// 覆盖:超时 skipped / 未超时保留 / MaxWaitSeconds=0 不限 / waiting_receive 不误伤(窄守卫)。
+func TestReaperQueueWaitTimeout(t *testing.T) {
+	st := newTestStore(t)
+
+	reg := workerreg.New(time.Minute, nil)
+	il := instancelog.New(t.TempDir(), 0)
+	exec := &fakeExecutor{pick: true}
+	sch := NewScheduler(st, exec, il, 50*time.Millisecond, testLog(), NoopCallbackBuilder{})
+
+	app := &domain.App{AppName: "test", Password: "p"}
+	_ = st.App.Create(app)
+	job := &domain.Job{AppID: app.ID, Name: "job1", ExecuteType: "http", MaxWaitSeconds: 5, RetryCount: 1, RetryIntervalSec: 1, FromID: "j1"}
+	_ = st.Job.Create(job)
+	jobNoLimit := &domain.Job{AppID: app.ID, Name: "job2", ExecuteType: "http", MaxWaitSeconds: 0, FromID: "j2"}
+	_ = st.Job.Create(jobNoLimit)
+
+	mk := func(j *domain.Job, status string, triggerAgo time.Duration) *domain.Instance {
+		ins := &domain.Instance{
+			JobID: j.ID, AppID: app.ID,
+			Status:      status,
+			TriggerType: "manual",
+			TriggerTime: time.Now().Add(-triggerAgo),
+		}
+		_ = st.Instance.Create(ins)
+		return ins
+	}
+
+	insTimeout := mk(job, domain.StatusQueued, 10*time.Second)   // 超 5s → skipped
+	insFresh := mk(job, domain.StatusQueued, time.Second)        // 未超时 → 仍 queued
+	insNoLimit := mk(jobNoLimit, domain.StatusQueued, time.Hour) // 不限 → 仍 queued
+	// 同 job 的 waiting_receive 实例:即便 TriggerTime 也超 5s,status=queued 窄守卫不得误伤。
+	// worker 在线(reg.Heartbeat),避免 reaper 第 1 步"失联"判定干扰断言。
+	start := time.Now()
+	insDispatched := &domain.Instance{
+		JobID: job.ID, AppID: app.ID,
+		Status:        domain.StatusWaitingReceive,
+		TriggerType:   "manual",
+		TriggerTime:   time.Now().Add(-10 * time.Second),
+		WorkerAddress: "w1:9000",
+		StartTime:     &start,
+	}
+	_ = st.Instance.Create(insDispatched)
+	reg.Heartbeat(workerreg.WorkerInfo{AppID: app.ID, WorkerAddress: "w1:9000", Protocol: "http", LastHeartbeat: time.Now()})
+
+	sch.reapOnce(reg)
+
+	got, _ := st.Instance.Get(insTimeout.ID)
+	if got.Status != domain.StatusSkipped {
+		t.Fatalf("超时排队实例应置 skipped, got %s", got.Status)
+	}
+	if !strings.Contains(got.Result, "排队等待超时") {
+		t.Errorf("result 应记超时原因, got %q", got.Result)
+	}
+	if got.NextRetryTime != nil {
+		t.Error("skipped 不可重试,不应设 next_retry_time(即便 RetryCount>0)")
+	}
+	if got.EndTime == nil || got.DurationMS <= 0 {
+		t.Errorf("终态应写 end_time/duration_ms, got end=%v dur=%d", got.EndTime, got.DurationMS)
+	}
+
+	if got, _ := st.Instance.Get(insFresh.ID); got.Status != domain.StatusQueued {
+		t.Errorf("未超时实例应仍为 queued, got %s", got.Status)
+	}
+	if got, _ := st.Instance.Get(insNoLimit.ID); got.Status != domain.StatusQueued {
+		t.Errorf("MaxWaitSeconds=0 应不限, got %s", got.Status)
+	}
+	if got, _ := st.Instance.Get(insDispatched.ID); got.Status != domain.StatusWaitingReceive {
+		t.Errorf("waiting_receive 实例不应被排队超时误伤, got %s", got.Status)
+	}
+}
+
+// TestReaperQueueWaitTimeoutRemovesPending 验证超时被 skipped 的实例同时从内存优先队列摘除。
+func TestReaperQueueWaitTimeoutRemovesPending(t *testing.T) {
+	st := newTestStore(t)
+
+	reg := workerreg.New(time.Minute, nil)
+	il := instancelog.New(t.TempDir(), 0)
+	exec := &fakeExecutor{pick: true}
+	sch := NewScheduler(st, exec, il, 50*time.Millisecond, testLog(), NoopCallbackBuilder{})
+
+	app := &domain.App{AppName: "test", Password: "p"}
+	_ = st.App.Create(app)
+	job := &domain.Job{AppID: app.ID, Name: "job1", ExecuteType: "http", MaxWaitSeconds: 5}
+	_ = st.Job.Create(job)
+
+	ins := &domain.Instance{
+		JobID: job.ID, AppID: app.ID,
+		Status:      domain.StatusQueued,
+		TriggerType: "manual",
+		TriggerTime: time.Now().Add(-10 * time.Second),
+	}
+	_ = st.Instance.Create(ins)
+	sch.pushPending(ins, job, 0)
+	if n := sch.pendingLen(); n != 1 {
+		t.Fatalf("入队后 pendingLen 应为 1, got %d", n)
+	}
+
+	sch.reapOnce(reg)
+
+	if got, _ := st.Instance.Get(ins.ID); got.Status != domain.StatusSkipped {
+		t.Fatalf("应置 skipped, got %s", got.Status)
+	}
+	if n := sch.pendingLen(); n != 0 {
+		t.Errorf("skipped 后实例应从优先队列摘除, pendingLen 应为 0, got %d", n)
+	}
+}
+
 // 辅助：fake Executor
 type fakeExecutor struct {
 	pick bool

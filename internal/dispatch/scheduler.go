@@ -575,6 +575,21 @@ func (s *Scheduler) popPending() (*manualItem, bool) {
 	return item, true
 }
 
+// removePending 把一个仍在内存优先队列里的实例摘除(排队等待超时置 skipped 后调用)。
+// 命中(仍在堆)则 heap.Remove 按 pqIdx 定位删除并清索引;未命中(已 pop 派发中/从未入队)no-op——
+// 漏网的 stale item 由派发路径既有的终态检查(RunManualDispatcher re-push 分支/runManualHeld
+// 派前检查)兜住丢弃,不会误派。必须持 pqMu:heap.Remove 非线程安全,且与 Push/Pop/Fix 互斥。
+func (s *Scheduler) removePending(instanceID int64) {
+	s.pqMu.Lock()
+	defer s.pqMu.Unlock()
+	item, ok := s.pqIndex[instanceID]
+	if !ok {
+		return
+	}
+	heap.Remove(&s.pq, item.pqIdx)
+	delete(s.pqIndex, instanceID)
+}
+
 // UpdateQueuedPriority 调整一个 queued 实例在手动派发优先队列里的优先级,即时生效。
 // 命中(实例仍在堆)则改 item.priority + heap.Fix 按 pqIdx 重排;未命中(已 pop 派发中 / 已终态 /
 // 从未入队)返回 false——调用方(service.SetPriority)据此仅落 DB(DB 为权威,重启 RecoverQueued 据此重排;
@@ -865,6 +880,51 @@ func (s *Scheduler) reapOnce(reg *workerreg.Registry) {
 			}
 			s.finalizeReaped(&ins, domain.StatusFailed, "worker 无法处理已解绑", job)
 		}
+	}
+
+	// 3. 扫描 queued 排队等待超时的实例(MaxWaitSeconds)→ skipped
+	s.skipOverdueQueued(time.Now())
+}
+
+// skipOverdueQueued 把 queued 等待超过 Job.MaxWaitSeconds 的实例置 skipped(终态,不可重试)。
+// 计时自 TriggerTime(创建时刻)起算,含 runJob delay 的延迟入队期;MaxWaitSeconds<=0 不限。
+//
+// 检测放 reaper 周期扫描而非派发循环 pop 路径:并发打满时派发器反复 pop/re-push 堆顶,
+// 低优先级实例饿死永不被 pop,恰恰漏掉最该超时的实例;周期扫描(ListQueued 全量)无此盲点。
+// queued 实例不持有并发槽(槽在派发 tryAcquire 成功时才绑定),置终态无需释放槽,亦不衔接
+// scheduleRetry(skipped 语义上不重试)。竞态:MarkSkippedWithCallback 以 status=queued 窄守卫
+// 写入,与并发派发(queued→waiting_receive)互斥——rows==0 表示派发胜出,跳过后续动作。
+func (s *Scheduler) skipOverdueQueued(now time.Time) {
+	list, err := s.store.Instance.ListQueued(s.limit)
+	if err != nil {
+		s.log.Error("reaper 扫描排队超时实例失败", "err", err)
+		return
+	}
+	if len(list) == 0 {
+		return
+	}
+	jobs := s.loadJobs(list) // 批量预加载,消除 N+1
+	for i := range list {
+		ins := list[i]
+		job := jobs[ins.JobID]
+		if job == nil || job.MaxWaitSeconds <= 0 {
+			continue
+		}
+		wait := time.Duration(job.MaxWaitSeconds) * time.Second
+		if now.Sub(ins.TriggerTime) <= wait {
+			continue
+		}
+		reason := "排队等待超时(>" + strconv.Itoa(job.MaxWaitSeconds) + "s 未派发)"
+		rows, err := s.store.Instance.MarkSkippedWithCallback(ins.ID, reason, s.cbBuild(job, domain.StatusSkipped))
+		if err != nil {
+			s.log.Error("标记排队超时失败", "instance_id", ins.ID, "err", err)
+			continue
+		}
+		if rows == 0 {
+			continue // 已被并发派发/置终态,不重复 appendLog/removePending
+		}
+		s.appendLogRaw(&ins, "STATUS", "warn", "排队等待超时→skipped: "+reason)
+		s.removePending(ins.ID)
 	}
 }
 

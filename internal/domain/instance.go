@@ -14,7 +14,7 @@ const (
 	StatusSuccess        = "success"         // 成功
 	StatusFailed         = "failed"          // 失败(worker 失联/派发失败/重启清理)
 	StatusTimeout        = "timeout"         // 执行超时(reaper 据 job.TimeoutSec;与 failed 同样可重试)
-	StatusSkipped        = "skipped"         // 跳过(排队等待超时;⚠ 当前未实现,预留——无代码路径产出此状态,且不可重试)
+	StatusSkipped        = "skipped"         // 跳过(queued 排队等待超 Job.MaxWaitSeconds,reaper 标记;不可重试)
 	StatusCanceled       = "canceled"        // 取消
 	StatusStopped        = "stopped"         // 手动取消
 )
@@ -44,7 +44,7 @@ func TerminalStatuses() []string {
 }
 
 // StatusRetryable 是否可重试态(failed/timeout)。reaper 自动重试(RetryPump 扫这两个态)与 OpenAPI 手动
-// Retry 均据此判定;success/skipped/canceled/stopped 不可重试(skipped 预留排队超时,语义上亦不重试)。
+// Retry 均据此判定;success/skipped/canceled/stopped 不可重试(skipped=排队超时主动放弃,语义上不重试)。
 func StatusRetryable(s string) bool {
 	switch s {
 	case StatusFailed, StatusTimeout:

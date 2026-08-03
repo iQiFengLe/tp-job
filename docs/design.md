@@ -138,7 +138,7 @@ type Instance struct {
 | `success` | 成功 |
 | `failed` | 失败(worker 失联/派发失败/重启清理) |
 | `timeout` | 执行超时(reaper 据 `TimeoutSec`;与 `failed` 同样可重试) |
-| `skipped` | 跳过(排队等待超时;⚠ 当前未实现,预留——无代码路径产出此态,且不可重试) |
+| `skipped` | 跳过(queued 排队等待超 `MaxWaitSeconds`,reaper 标记;不可重试) |
 | `canceled` | 取消 |
 | `stopped` | 手动停止 |
 
@@ -261,7 +261,7 @@ worker 处理任务时若遇资源不足等,可回报"我无法处理,请重新�
 
 - `Run`:**自适应节拍**扫描 `Job.NextRunTime` 到期 → 认领(`AdvanceNextRun` 乐观锁)→ 选 worker → 派发(§6.2)。每轮扫完睡到「最近的 next_run_time」那一刻(`NextDueTime`,clamp 到 [interval_ms, 1min]——下限防认领失败 busy-loop,上限防唤醒丢失),`JobService` 创建/更新 job 后经 `NotifyScheduleChanged` 提前唤醒;无到期任务时 DB 空扫降为 1/min。
 - **任务级并发槽**随实例生命周期持有:派发后绑定,worker 回报终态或 reaper 转移才释放。
-- 手动触发超限 → 内存队列 + DB 两层排队(`MaxWaitSeconds` 排队等待超时为**预留语义,当前未实现**——配置无效果,亦无代码路径产出 `skipped`,见 §4)。
+- 手动触发超限 → 内存队列 + DB 两层排队。**排队等待超时**:`MaxWaitSeconds>0` 时,实例在 `queued` 态停留超过该秒数(自 `TriggerTime` 起算,含 runJob delay 的延迟入队期;并发满排队 / 无在线 worker 退避 / 重启恢复排队不加区分)由 reaper 周期扫描(粒度=调度 interval)置 `skipped`(终态,不重试、不占槽),并触发实例状态回调;`0`=不限(默认)。与并发派发的竞态由 `status='queued'` 窄守卫裁决(派发胜出)。
 - **优先级**:push 架构下优先级唯一作用域=派发顺序(手动队列按 `priority` desc, 同级 FIFO)。实例一旦 `waiting_receive`/`running` 已 POST 出去调整无意义,故仅 `queued` 实例可调(`POST /api/apps/:appId/instances/:iid/priority`):经指针堆 `heap.Fix` 即时重排内存队列 + 落 DB(重启 `RecoverQueued` 据此重排)。定时触发不参与优先级(走任务级串行 `tryAcquire`)。
 - **派发层"无在线 worker"语义**(与 reaper warmup 对称,§6.2):app 无在线 worker(重启窗口 / 全挂)时实例保持 `queued` 退避重入队,**不判 failed、不消耗 `RetryCount`**;仅有在线但 tag 全不匹配才 failed。重启被 `RecoverQueued` 恢复的 queued 实例据此不被批量误杀。
 - **reaper**:扫 `waiting_receive`/`running` 做失败转移,均触发重试:

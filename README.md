@@ -104,7 +104,7 @@ worker 启动 → 心跳 {appName, workerAddress, systemMetrics, tags} (无 toke
 | `success` | 成功 |
 | `failed` | 失败(worker 失联/派发失败/重启清理) |
 | `timeout` | 执行超时 |
-| `skipped` | 排队等待超时(⚠ 当前未实现,预留) |
+| `skipped` | 排队等待超时(queued 超 `MaxWaitSeconds`,不可重试) |
 | `canceled` / `stopped` | 取消 / 手动停止 |
 
 终态不可回退(worker 迟到上报忽略;`MarkDispatched` / `UpdateResult` 均守护终态)。

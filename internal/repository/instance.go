@@ -422,6 +422,44 @@ func (s InstanceStore) FailDispatchWithCallback(id int64, reason string, build f
 	return rows, err
 }
 
+// MarkSkippedWithCallback 排队等待超时专用:queued → skipped。rows>0 且 build(latest) 非 nil 才插回调。
+//
+// 守卫用 status='queued' 而非"非终态":扫超时(reaper)与派发(queued→waiting_receive)并发时,
+// 宽守卫会把已被并发派发的实例从 waiting_receive 误标 skipped——实例已在 worker 上执行,
+// 本地却定格 skipped 且无人再推进(不可重试),任务静默丢失。窄守卫下该竞态 rows=0,派发胜出。
+// 终态写入复用 resultFields(end_time + duration_ms;StartTime 为 nil 时 duration 自 TriggerTime
+// 起算,恰好=排队等待时长)。
+func (s InstanceStore) MarkSkippedWithCallback(id int64, reason string, build func(latest *domain.Instance) *domain.Callback) (int64, error) {
+	var rows int64
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		fields := resultFields(domain.StatusSkipped, reason)
+		if now, ok := fields["end_time"].(time.Time); ok {
+			fields["duration_ms"] = s.durationMillisFor(tx, id, now)
+		}
+		res := tx.Model(&domain.Instance{}).
+			Where("id = ? AND status = ?", id, domain.StatusQueued).
+			Updates(fields)
+		if res.Error != nil {
+			return res.Error
+		}
+		rows = res.RowsAffected
+		if rows == 0 || build == nil {
+			return nil
+		}
+		var latest domain.Instance
+		if err := tx.Where("id = ?", id).First(&latest).Error; err != nil {
+			return err
+		}
+		cb := build(&latest)
+		if cb == nil {
+			return nil
+		}
+		cb.InstanceID = id
+		return tx.Create(cb).Error
+	})
+	return rows, err
+}
+
 // SetStatusWithCallback 强制写状态(无守护);rows>0 且 build(latest) 非 nil 才插回调。
 func (s InstanceStore) SetStatusWithCallback(id int64, status, result string, build func(latest *domain.Instance) *domain.Callback) (int64, error) {
 	if build == nil {
