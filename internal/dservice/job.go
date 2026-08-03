@@ -25,7 +25,7 @@ func NewJobService(st *repository.Store, sch *dispatch.Scheduler) *JobService {
 	return &JobService{st: st, sch: sch}
 }
 
-// computeNextRun 按 job 当前调度配置推算下次执行时间;disabled 或 api/run_at 返回 nil。
+// computeNextRun 按 job 当前调度配置推算下次执行时间;disabled 或 api 返回 nil。
 // Create 与 Update 共用,确保启用/改调度后 next_run 一致地由配置驱动。
 func computeNextRun(job *domain.Job) (*time.Time, error) {
 	if !job.Enabled {
@@ -98,9 +98,9 @@ func validateJob(j *domain.Job) error {
 			return errors.New("callback_url 必须是合法 http(s) URL")
 		}
 	}
-	// 启用 + 自动调度类型必须有合法表达式(已过期的合法一次性 cron 例外:无未来触发仍允许,next_run 置 nil)
+	// 启用 + 自动调度类型必须有合法表达式(已过期的合法一次性 cron/run_at 例外:无未来触发仍允许,next_run 置 nil)
 	if j.Enabled && (j.ScheduleKind == "cron" || j.ScheduleKind == "fix_rate" ||
-		j.ScheduleKind == "fix_delay" || j.ScheduleKind == "delay") {
+		j.ScheduleKind == "fix_delay" || j.ScheduleKind == "delay" || j.ScheduleKind == "run_at") {
 		if _, err := schedtime.NextByKind(j.ScheduleKind, j.ScheduleExpr, time.Now()); err != nil {
 			if !errors.Is(err, schedtime.ErrNoFutureTrigger) {
 				return err

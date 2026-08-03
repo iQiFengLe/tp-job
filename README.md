@@ -113,10 +113,10 @@ worker 启动 → 心跳 {appName, workerAddress, systemMetrics, tags} (无 toke
 
 | `schedule_kind` | `schedule_expr` |
 |---|---|
-| `cron` | 标准 5 段 `"0 9 * * *"` |
+| `cron` | 标准 5 段 `"0 9 * * *"`(亦兼容 Quartz 6/7 段,含秒/年/?/L/W/#) |
 | `fix_rate` / `fix_delay` | 毫秒数 `"5000"` |
 | `delay` | 秒数 `"300"` |
-| `run_at` | RFC3339 一次性 |
+| `run_at` | RFC3339 一次性(到点触发一次;已过期合法可存,不触发) |
 | `api` | —(仅 API/手动触发) |
 
 ### 实例状态变更回调
@@ -182,7 +182,7 @@ payload 为事件瞬间快照。投递语义为**至少一次**(at-least-once):
 > 管理员账户走 admin_user 表(首次启动 seed admin/admin123),不支持 env 注入。
 
 实例日志落 `{log.dir}/instances/{appID}/{instanceID}_{rootInstanceID}.log`;`log.instance_retention_days`
-按 mtime 清理(0=不清理)。
+按 mtime 清理(0=未设置,兜底 90 天;-1=不清理)。
 
 ## 部署
 

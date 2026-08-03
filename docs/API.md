@@ -224,7 +224,7 @@ SessionAuth,幂等。响应 data:`{logged_out: true}`。
 | `start_time` | int64? | — | 生效起始(毫秒戳) |
 | `end_time` | int64? | — | 生效截止(毫秒戳) |
 | `max_concurrency` | int | 1 | 最大并发实例数 |
-| `max_wait_seconds` | int | 0 | 并发满时排队等待秒 |
+| `max_wait_seconds` | int | 0 | 并发满时排队等待秒(⚠ 预留未实现,配置无效果) |
 | `retry_count` | int | 0 | 失败重试次数 |
 | `retry_interval_sec` | int | 0 | 重试间隔 |
 | `retry_jitter` | string | — | 抖动区间 `"min:max"` |

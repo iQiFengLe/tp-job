@@ -152,14 +152,15 @@ type Instance struct {
 
 | `ScheduleKind` | `ScheduleExpr` | 说明 |
 |---|---|---|
-| `cron` | `"0 9 * * *"` | 标准 5 段 cron |
+| `cron` | `"0 9 * * *"` | 标准 5 段,或 Quartz 6/7 段(秒/年/?/L/W/#,双引擎;带年份段可表达一次性定时,已过期者合法可存,next_run=nil 不触发) |
 | `fix_rate` | `"5000"`(ms) | 固定频率 |
 | `fix_delay` | `"5000"`(ms) | 固定延迟(上次完成后再计时) |
 | `delay` | `"300"`(s) | 创建后延迟触发 |
-| `run_at` | RFC3339 | 一次性定时 |
+| `run_at` | RFC3339 | 一次性定时,到点触发一次;已过期合法可存(next_run=nil 不触发,同过期一次性 cron) |
 | `api` | — | 仅 API/手动触发,无自动调度 |
 
-`schedtime.ComputeNextRun` 按 `ScheduleKind` 分派推算 `NextRunTime`,调度器据此认领到期任务。
+`schedtime.NextByKind` 按 `ScheduleKind` 分派推算 `NextRunTime`,调度器据此认领到期任务。
+另:`Job.StartTime`/`EndTime` 为**生效窗口**(可选,nil=无界)——起始前不自动调度(游标跳到 start_time),截止后 next_run 置空停摆(保持 enabled);仅约束自动调度,手动触发不受限。
 
 ---
 
@@ -260,7 +261,7 @@ worker 处理任务时若遇资源不足等,可回报"我无法处理,请重新�
 
 - `Run`:**自适应节拍**扫描 `Job.NextRunTime` 到期 → 认领(`AdvanceNextRun` 乐观锁)→ 选 worker → 派发(§6.2)。每轮扫完睡到「最近的 next_run_time」那一刻(`NextDueTime`,clamp 到 [interval_ms, 1min]——下限防认领失败 busy-loop,上限防唤醒丢失),`JobService` 创建/更新 job 后经 `NotifyScheduleChanged` 提前唤醒;无到期任务时 DB 空扫降为 1/min。
 - **任务级并发槽**随实例生命周期持有:派发后绑定,worker 回报终态或 reaper 转移才释放。
-- 手动触发超限 → 内存队列 + DB 两层排队,`MaxWaitSeconds` 超时落 `skipped`。
+- 手动触发超限 → 内存队列 + DB 两层排队(`MaxWaitSeconds` 排队等待超时为**预留语义,当前未实现**——配置无效果,亦无代码路径产出 `skipped`,见 §4)。
 - **优先级**:push 架构下优先级唯一作用域=派发顺序(手动队列按 `priority` desc, 同级 FIFO)。实例一旦 `waiting_receive`/`running` 已 POST 出去调整无意义,故仅 `queued` 实例可调(`POST /api/apps/:appId/instances/:iid/priority`):经指针堆 `heap.Fix` 即时重排内存队列 + 落 DB(重启 `RecoverQueued` 据此重排)。定时触发不参与优先级(走任务级串行 `tryAcquire`)。
 - **派发层"无在线 worker"语义**(与 reaper warmup 对称,§6.2):app 无在线 worker(重启窗口 / 全挂)时实例保持 `queued` 退避重入队,**不判 failed、不消耗 `RetryCount`**;仅有在线但 tag 全不匹配才 failed。重启被 `RecoverQueued` 恢复的 queued 实例据此不被批量误杀。
 - **reaper**:扫 `waiting_receive`/`running` 做失败转移,均触发重试:
@@ -315,7 +316,7 @@ type InstanceLogger interface {
 }
 ```
 
-- per-instance `sync.Mutex` 保证多 goroutine 写有序;按 mtime + `log.instance_retention_days` 清理(0 = 不清理)。
+- per-instance `sync.Mutex` 保证多 goroutine 写有序;按 mtime + `log.instance_retention_days` 清理(0=未设置,兜底 90 天;-1=不清理)。
 - `GET .../instances/:iid/logs` 读单实例日志文件(按行 offset/limit 分页);**不在程序内聚合**——同链路串联靠文件名格式 `{id}_{root}`,由外部工具按名分析。
 
 ---

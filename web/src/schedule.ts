@@ -11,8 +11,9 @@ export const scheduleKindOptions: { label: string; value: ScheduleKind }[] = [
   { label: 'API 触发', value: 'api' },
 ];
 
-// 自动调度类型(有固定节奏、受生效窗口约束):cron/固定频率/固定延迟/延迟执行。
-// api(纯手动触发)、run_at(指定时刻一次性)不算自动调度——无周期,生效窗口对它们无意义。
+// 周期调度类型(有固定节奏、受生效窗口约束):cron/固定频率/固定延迟/延迟执行。
+// api 纯手动触发;run_at 是指定时刻的一次性自动调度(后端到点触发一次)——
+// 生效窗口对它意义不大,前端不展示窗口字段(后端窗口逻辑对 run_at 同样生效)。
 export const AUTO_KINDS: ScheduleKind[] = ['cron', 'fix_rate', 'fix_delay', 'delay'];
 export const isAutoKind = (k: ScheduleKind | undefined): boolean => !!k && (AUTO_KINDS as string[]).includes(k);
 

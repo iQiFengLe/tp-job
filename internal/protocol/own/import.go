@@ -96,10 +96,10 @@ func convertPJJob(pj powerjob.JobInfoDTO, appID int64, serverKey string) *domain
 	}
 }
 
-// isAutoKind 是否自动调度类型(需校验表达式合法性)。api/run_at 不自动调度。
+// isAutoKind 是否自动调度类型(需校验表达式合法性)。api 不自动调度。
 func isAutoKind(kind string) bool {
 	switch kind {
-	case "cron", "fix_rate", "fix_delay", "delay":
+	case "cron", "fix_rate", "fix_delay", "delay", "run_at":
 		return true
 	}
 	return false
@@ -162,7 +162,7 @@ func (d Deps) importJobs(appID int64, serverKey string, pjs []powerjob.JobInfoDT
 		item.Conflict = existingJob != nil
 
 		// 自动调度类型的表达式预检(Quartz cron 由双引擎兼容;语法非法则跳过)。
-		// 已过期的合法一次性 cron(无未来触发)不跳过——对齐 PowerJob 允许保存过期 job,导入后 next_run=nil 不触发。
+		// 已过期的合法一次性 cron/run_at(无未来触发)不跳过——对齐 PowerJob 允许保存过期 job,导入后 next_run=nil 不触发。
 		if isAutoKind(job.ScheduleKind) {
 			if _, e := schedtime.NextByKind(job.ScheduleKind, job.ScheduleExpr, now); e != nil {
 				if !errors.Is(e, schedtime.ErrNoFutureTrigger) {

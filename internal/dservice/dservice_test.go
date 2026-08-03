@@ -129,6 +129,41 @@ func TestJobValidateWindow(t *testing.T) {
 	}
 }
 
+// Job.Create run_at(一次性定时):未来时刻推算 next_run;已过期合法放行(next_run=nil 不触发);
+// 语法非法拒绝。
+func TestJobCreateRunAt(t *testing.T) {
+	st, sch, _ := newSvc(t)
+	jobSvc := NewJobService(st, sch)
+	appSvc := NewAppService(st)
+	app, _ := appSvc.Create("a", "p", 0)
+
+	// 未来时刻 → next_run 指向该时刻
+	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	j := &domain.Job{AppID: app.ID, Name: "j1", ExecuteType: "http",
+		ScheduleKind: "run_at", ScheduleExpr: future, Enabled: true}
+	if err := jobSvc.Create(j); err != nil {
+		t.Fatal(err)
+	}
+	if j.NextRunTime == nil {
+		t.Fatal("未来 run_at 应有 next_run_time")
+	}
+	// 已过期 → 合法放行,next_run=nil(对齐过期一次性 cron)
+	past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	j2 := &domain.Job{AppID: app.ID, Name: "j2", ExecuteType: "http",
+		ScheduleKind: "run_at", ScheduleExpr: past, Enabled: true}
+	if err := jobSvc.Create(j2); err != nil {
+		t.Fatalf("过期 run_at 应放行: %v", err)
+	}
+	if j2.NextRunTime != nil {
+		t.Fatal("过期 run_at 应 next_run=nil(不触发)")
+	}
+	// 语法非法 → 拒绝
+	if err := jobSvc.Create(&domain.Job{AppID: app.ID, Name: "j3", ExecuteType: "http",
+		ScheduleKind: "run_at", ScheduleExpr: "not-a-time", Enabled: true}); err == nil {
+		t.Fatal("非法 run_at 表达式应报错")
+	}
+}
+
 // SetPriority:仅 queued 实例可调(非 queued→ErrInstanceNotQueued);queued 通过时 DB 写入新 priority。
 // 内存堆同步(sch.UpdateQueuedPriority)由 scheduler_test.TestUpdateQueuedPriority 覆盖,此处聚焦 service 编排。
 func TestSetPriority(t *testing.T) {

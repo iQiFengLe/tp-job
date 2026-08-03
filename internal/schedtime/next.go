@@ -57,10 +57,11 @@ func NextCron(expr string, from time.Time) (time.Time, error) {
 }
 
 // NextByKind 按统一 ScheduleKind 计算下次执行时间(domain 模型用)。
-//   - cron:标准 5 段表达式
+//   - cron:标准 5 段表达式(或 Quartz 6/7 段,见 ValidateCron)
 //   - fix_rate / fix_delay:毫秒数(正整数)
 //   - delay:秒数(正整数)
-//   - api / run_at:返回 nil(不自动调度)
+//   - run_at:RFC3339 一次性定时;已过期(<=from)→ ErrNoFutureTrigger(合法可存,next_run=nil 不触发)
+//   - api:返回 nil(不自动调度)
 func NextByKind(kind, expr string, from time.Time) (*time.Time, error) {
 	switch kind {
 	case "cron":
@@ -96,7 +97,20 @@ func NextByKind(kind, expr string, from time.Time) (*time.Time, error) {
 		}
 		n := from.Add(d)
 		return &n, nil
-	case "api", "run_at", "":
+	case "run_at":
+		if expr == "" {
+			return nil, fmt.Errorf("run_at 缺少时间表达式(RFC3339)")
+		}
+		tm, err := time.Parse(time.RFC3339, expr)
+		if err != nil {
+			return nil, fmt.Errorf("run_at 表达式必须是 RFC3339 时间: %w", err)
+		}
+		if !tm.After(from) {
+			// 已过期的合法一次性定时:与过期一次性 cron 同语义——允许保存,next_run=nil 不触发。
+			return nil, fmt.Errorf("run_at %q 已过期,无未来触发时间: %w", expr, ErrNoFutureTrigger)
+		}
+		return &tm, nil
+	case "api", "":
 		return nil, nil
 	}
 	return nil, fmt.Errorf("未知 schedule_kind: %s", kind)

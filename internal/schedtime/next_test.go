@@ -98,3 +98,31 @@ func TestNextCronNoneFuture(t *testing.T) {
 		t.Errorf("期望 2099,得 %v", next.Year())
 	}
 }
+
+func TestNextByKindRunAt(t *testing.T) {
+	now := time.Now()
+
+	// 未来时刻:一次性触发,返回该时刻(含毫秒/Z 的 RFC3339,对齐前端 dayjs.toISOString())
+	future := now.Add(time.Hour).UTC().Format(time.RFC3339)
+	next, err := NextByKind("run_at", future, now)
+	if err != nil {
+		t.Fatalf("未来 run_at: %v", err)
+	}
+	want, _ := time.Parse(time.RFC3339, future)
+	if !next.Equal(want) {
+		t.Errorf("run_at next 期望 %v,得 %v", want, *next)
+	}
+
+	// 已过期:合法但无未来触发 → ErrNoFutureTrigger(允许保存,next_run=nil 不触发)
+	past := now.Add(-time.Hour).UTC().Format(time.RFC3339)
+	if _, err := NextByKind("run_at", past, now); !errors.Is(err, ErrNoFutureTrigger) {
+		t.Errorf("过期 run_at 期望 ErrNoFutureTrigger,得 %v", err)
+	}
+
+	// 语法非法:普通 error(非 ErrNoFutureTrigger),保存/导入应拦
+	for _, bad := range []string{"", "not-a-time", "2026-08-03 12:00:00"} {
+		if _, err := NextByKind("run_at", bad, now); err == nil || errors.Is(err, ErrNoFutureTrigger) {
+			t.Errorf("非法 run_at %q 期望语法错误,得 %v", bad, err)
+		}
+	}
+}
