@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"errors"
 	"time"
 
 	"gorm.io/gorm"
@@ -61,6 +62,23 @@ func (s JobStore) ListDue(now time.Time, limit int) ([]domain.Job, error) {
 	err := s.db.Where("enabled = ? AND next_run_time IS NOT NULL AND next_run_time <= ?", true, now).
 		Order("next_run_time ASC").Limit(limit).Find(&jobs).Error
 	return jobs, err
+}
+
+// NextDueTime 返回全部启用 job 中最近的 next_run_time(无待调度任务返回 nil)。
+// 供调度器自适应睡眠:睡到该时刻再扫,而非固定周期空扫。用 Take 而非 MIN() 聚合——
+// 走 model 扫描由 gorm 统一处理 datetime 解析,规避 sqlite 聚合返回串的时间解析差异。
+func (s JobStore) NextDueTime() (*time.Time, error) {
+	var job domain.Job
+	err := s.db.Select("next_run_time").
+		Where("enabled = ? AND next_run_time IS NOT NULL", true).
+		Order("next_run_time ASC").Limit(1).Take(&job).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return job.NextRunTime, nil
 }
 
 // AdvanceNextRun 原子推进 next_run_time(调度器"认领",防并发重复触发):

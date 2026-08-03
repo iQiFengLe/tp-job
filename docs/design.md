@@ -258,7 +258,7 @@ worker 处理任务时若遇资源不足等,可回报"我无法处理,请重新�
 
 统一调度器(合并了历史两套循环):
 
-- `Run`:扫描 `Job.NextRunTime` 到期 → 认领(`AdvanceNextRun` 乐观锁)→ 选 worker → 派发(§6.2)。
+- `Run`:**自适应节拍**扫描 `Job.NextRunTime` 到期 → 认领(`AdvanceNextRun` 乐观锁)→ 选 worker → 派发(§6.2)。每轮扫完睡到「最近的 next_run_time」那一刻(`NextDueTime`,clamp 到 [interval_ms, 1min]——下限防认领失败 busy-loop,上限防唤醒丢失),`JobService` 创建/更新 job 后经 `NotifyScheduleChanged` 提前唤醒;无到期任务时 DB 空扫降为 1/min。
 - **任务级并发槽**随实例生命周期持有:派发后绑定,worker 回报终态或 reaper 转移才释放。
 - 手动触发超限 → 内存队列 + DB 两层排队,`MaxWaitSeconds` 超时落 `skipped`。
 - **优先级**:push 架构下优先级唯一作用域=派发顺序(手动队列按 `priority` desc, 同级 FIFO)。实例一旦 `waiting_receive`/`running` 已 POST 出去调整无意义,故仅 `queued` 实例可调(`POST /api/apps/:appId/instances/:iid/priority`):经指针堆 `heap.Fix` 即时重排内存队列 + 落 DB(重启 `RecoverQueued` 据此重排)。定时触发不参与优先级(走任务级串行 `tryAcquire`)。

@@ -654,7 +654,7 @@ func TestDispatchNoWorkerRequeues(t *testing.T) {
 	reg := workerreg.New(time.Minute, nil) // 初始无在线 worker
 	il := instancelog.New(t.TempDir(), 0)
 	sch := NewScheduler(st, New(reg, time.Second), il, 50*time.Millisecond, discardLog(), NoopCallbackBuilder{})
-	sch.reg = reg // 注入(正常由 Start):dispatchToWorker 的 HasOnlineWorker 据此判定
+	sch.reg = reg                          // 注入(正常由 Start):dispatchToWorker 的 HasOnlineWorker 据此判定
 	t.Cleanup(func() { sch.stopTimers() }) // 取消 noWorkerBackoff 的 AfterFunc,防悬挂
 
 	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
@@ -759,9 +759,9 @@ func TestRetryBackoff(t *testing.T) {
 
 func TestParseJitterRange(t *testing.T) {
 	cases := []struct {
-		s          string
-		min, max   float64
-		ok         bool
+		s        string
+		min, max float64
+		ok       bool
 	}{
 		{"", 0, 0, false},
 		{"0.5:1", 0.5, 1, true},
@@ -771,9 +771,9 @@ func TestParseJitterRange(t *testing.T) {
 		// 单值:min=max=该值(等同 "v:v")
 		{"1", 1, 1, true},
 		{"0.5", 0.5, 0.5, true},
-		{"0", 0, 0, false},   // <=0 非法
-		{":1", 0, 0, false},  // min 空
-		{"0:1", 0, 0, false}, // min<=0
+		{"0", 0, 0, false},     // <=0 非法
+		{":1", 0, 0, false},    // min 空
+		{"0:1", 0, 0, false},   // min<=0
 		{"1:0.5", 0, 0, false}, // max<min
 		{"abc:def", 0, 0, false},
 	}
@@ -992,4 +992,64 @@ func TestRepushTerminalDoesNotLeakSlot(t *testing.T) {
 	if hitsN != 1 {
 		t.Errorf("worker 应只收到 A 的派发(1 次), got %d — 满载下出现超发派发", hitsN)
 	}
+}
+
+// nextScanDelay clamp:空库→上限;到期在过去→下限 interval(防认领失败 busy-loop);
+// 近期到期→睡到那一刻;远期到期→上限兜底。
+func TestNextScanDelay(t *testing.T) {
+	st := newTestStore(t)
+	interval := 50 * time.Millisecond
+	sch := NewScheduler(st, nil, nil, interval, discardLog(), NoopCallbackBuilder{})
+
+	if d := sch.nextScanDelay(); d != maxScanSleep {
+		t.Fatalf("空库应睡上限: got %v want %v", d, maxScanSleep)
+	}
+
+	past := time.Now().Add(-time.Second)
+	job := &domain.Job{AppID: 1, Name: "j", ExecuteType: "http", Enabled: true, NextRunTime: &past}
+	if err := st.Job.Create(job); err != nil {
+		t.Fatal(err)
+	}
+	if d := sch.nextScanDelay(); d != interval {
+		t.Fatalf("到期在过去应钳到下限 interval: got %v want %v", d, interval)
+	}
+
+	soon := time.Now().Add(30 * time.Second)
+	if err := st.Job.Update(job.ID, map[string]any{"next_run_time": soon}); err != nil {
+		t.Fatal(err)
+	}
+	if d := sch.nextScanDelay(); d <= 25*time.Second || d > 30*time.Second {
+		t.Fatalf("近期到期应睡到到期时刻附近: got %v", d)
+	}
+
+	far := time.Now().Add(2 * time.Hour)
+	if err := st.Job.Update(job.ID, map[string]any{"next_run_time": far}); err != nil {
+		t.Fatal(err)
+	}
+	if d := sch.nextScanDelay(); d != maxScanSleep {
+		t.Fatalf("远期到期应钳到上限兜底: got %v want %v", d, maxScanSleep)
+	}
+}
+
+// 自适应唤醒:无 job 时调度循环睡在 maxScanSleep;新到期 job + NotifyScheduleChanged 后
+// 应立即被扫到并创建实例(不等满 1 分钟)。无在线 worker,实例停 queued。
+func TestSchedulerAdaptiveWake(t *testing.T) {
+	st := newTestStore(t)
+	reg := workerreg.New(time.Minute, nil)
+	sch := NewScheduler(st, New(reg, time.Second), nil, 50*time.Millisecond, discardLog(), NoopCallbackBuilder{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); sch.Wait() }()
+	sch.Start(ctx, reg)
+
+	now := time.Now()
+	job := &domain.Job{AppID: 1, Name: "j", ExecuteType: "http", ScheduleKind: "api", Enabled: true, NextRunTime: &now}
+	if err := st.Job.Create(job); err != nil {
+		t.Fatal(err)
+	}
+	sch.NotifyScheduleChanged()
+
+	waitFor(t, 2*time.Second, func() bool {
+		list, err := st.Instance.ListQueued(10)
+		return err == nil && len(list) >= 1
+	}, "唤醒后应立即调度到期 job 并创建实例")
 }

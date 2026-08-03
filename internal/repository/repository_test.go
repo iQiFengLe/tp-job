@@ -44,6 +44,32 @@ func TestAppCRUD(t *testing.T) {
 	}
 }
 
+// NextDueTime:返回启用 job 中最近的 next_run_time;禁用/nil 游标不参与,空库返回 nil。
+// 是调度器自适应睡眠(nextScanDelay)的数据源。
+func TestNextDueTime(t *testing.T) {
+	st := newTestStore(t)
+	if due, err := st.Job.NextDueTime(); err != nil || due != nil {
+		t.Fatalf("空库应返回 nil: due=%v err=%v", due, err)
+	}
+	now := time.Now()
+	far, near, disabledNear := now.Add(2*time.Hour), now.Add(time.Hour), now.Add(30*time.Minute)
+	mk := func(name string, enabled bool, next *time.Time) {
+		j := &domain.Job{AppID: 1, Name: name, ExecuteType: "http", Enabled: enabled, NextRunTime: next,
+			FromID: name, FromType: "SELF"} // idx_job_from(app_id,from_id,from_type) 唯一:from_id 需互异
+		if err := st.Job.Create(j); err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+	}
+	mk("far", true, &far)
+	mk("near", true, &near)
+	mk("disabled-near", false, &disabledNear) // 禁用:即使更近也不参与
+	mk("nil-next", true, nil)
+	due, err := st.Job.NextDueTime()
+	if err != nil || due == nil || !due.Equal(near) {
+		t.Fatalf("应返回启用 job 的最近到期: due=%v want=%v err=%v", due, near, err)
+	}
+}
+
 func TestJobAdvanceNextRun(t *testing.T) {
 	st := newTestStore(t)
 	now := time.Now()

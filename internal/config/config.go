@@ -55,7 +55,7 @@ type Log struct {
 
 // Scheduler 统一调度器参数。新 dispatch 调度器自带并发槽/排队语义,无需触发并发数等旧参数。
 type Scheduler struct {
-	IntervalMs int         `yaml:"interval_ms"` // 扫描周期(毫秒);reaper/retry/callback pump 复用
+	IntervalMs int         `yaml:"interval_ms"` // 定时调度睡眠下限(毫秒;自适应节拍,见 dispatch.Run);reaper/retry/callback pump 复用为固定周期
 	Callback   CallbackCfg `yaml:"callback"`    // 实例状态变更回调
 }
 

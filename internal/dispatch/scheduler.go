@@ -20,7 +20,8 @@ import (
 	"tp-job/internal/workerreg"
 )
 
-// Scheduler domain 调度器:周期扫描到期 Job → 认领(AdvanceNextRun 乐观锁)→ 经 Executor 派发。
+// Scheduler domain 调度器:自适应节拍扫描到期 Job(睡到最近 next_run_time,见 Run)→
+// 认领(AdvanceNextRun 乐观锁)→ 经 Executor 派发。
 //
 // 任务级并发槽随实例生命周期(派发成功后绑定到实例,worker 回报终态 / reaper 转移才经
 // ReleaseInFlight 释放)。定时触发固定串行(同 job 有实例在飞则跳过本次到期,不推进游标)。
@@ -44,6 +45,10 @@ type Scheduler struct {
 	pqIndex map[int64]*manualItem // instanceID → 堆内 item 指针(调整优先级定位用);Push 写、Pop/re-push 删
 	pqSeq   int64
 	wake    chan struct{}
+
+	// schedWake 定时调度循环的提前唤醒信号(JobService 创建/更新 job 后触发),
+	// 使"睡到最近到期时刻"的调度循环能感知新出现的更早到期任务,不必等满睡眠。
+	schedWake chan struct{}
 
 	slotMu sync.Mutex
 	slots  map[int64]int      // jobID -> 在飞实例计数(auto+manual 共享)
@@ -77,7 +82,7 @@ type Scheduler struct {
 	reg *workerreg.Registry
 }
 
-// NewScheduler 创建调度器。interval 为扫描周期。
+// NewScheduler 创建调度器。interval 为定时调度睡眠下限(nextScanDelay 下界)及 reaper/retry 固定周期。
 func NewScheduler(st *repository.Store, exec domain.Executor, il *instancelog.Logger, interval time.Duration, log *slog.Logger, cbBuilder CallbackBuilder) *Scheduler {
 	if interval <= 0 {
 		interval = time.Second
@@ -88,10 +93,11 @@ func NewScheduler(st *repository.Store, exec domain.Executor, il *instancelog.Lo
 	return &Scheduler{
 		store: st, executor: exec, il: il, log: log, cbBuilder: cbBuilder,
 		interval: interval, limit: 500,
-		wake:    make(chan struct{}, 1),
-		slots:   make(map[int64]int), held: make(map[int64]heldSlot),
-		pqIndex: make(map[int64]*manualItem),
-		timers:  make(map[int64]*time.Timer),
+		wake:      make(chan struct{}, 1),
+		schedWake: make(chan struct{}, 1),
+		slots:     make(map[int64]int), held: make(map[int64]heldSlot),
+		pqIndex:   make(map[int64]*manualItem),
+		timers:    make(map[int64]*time.Timer),
 		startedAt: time.Now(),
 	}
 }
@@ -185,19 +191,65 @@ func (s *Scheduler) cbBuild(job *domain.Job, eventStatus string) func(*domain.In
 	}
 }
 
-// Run 定时调度循环,直到 ctx 取消。
+// maxScanSleep 自适应睡眠上限:无待调度任务 / 最近到期还很远时的兜底重扫周期。
+// 调度写入路径(Create/Update)都会经 NotifyScheduleChanged 提前唤醒,此上限仅防
+// "唤醒丢失"(如直接改库)导致长期不扫;一次索引查询成本可忽略。
+const maxScanSleep = time.Minute
+
+// Run 定时调度循环(自适应节拍),直到 ctx 取消。
+//
+// 不再是固定 ticker 空扫:每轮扫完睡到「最近的 next_run_time」那一刻再扫——
+// 无到期任务时 DB 空扫降为 1/maxScanSleep,触发精度从"周期下限"变为按时刻准时唤醒。
+// 睡眠可被 NotifyScheduleChanged 提前打断(新建/改度的 job 可能把最近到期提前)。
 func (s *Scheduler) Run(ctx context.Context) {
 	s.log.Info("domain 调度器启动", "interval", s.interval)
-	t := time.NewTicker(s.interval)
-	defer t.Stop()
 	for {
+		s.runOnce(ctx)
+		delay := s.nextScanDelay()
+		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			s.log.Info("domain 调度器停止")
 			return
+		case <-s.schedWake: // 调度配置变更:最近到期可能提前,立即重扫
+			t.Stop()
 		case <-t.C:
-			s.runOnce(ctx)
 		}
+	}
+}
+
+// nextScanDelay 计算距下次扫描的睡眠时长,clamp 到 [interval, maxScanSleep]:
+//   - 下限 interval:到期 job 认领失败(槽被在飞实例占/并发认领)时游标不推进,
+//     next_run_time 停在过去——不钳下界会 busy-loop 空转;clamp 后等价旧的固定周期行为。
+//   - 上限 maxScanSleep:唤醒丢失的安全兜底(见 const 注释)。
+// 查询失败按 interval 保守重扫(DB 抖动期间不致长眠)。
+func (s *Scheduler) nextScanDelay() time.Duration {
+	due, err := s.store.Job.NextDueTime()
+	if err != nil {
+		s.log.Error("查询最近到期时间失败,按 interval 重扫", "err", err)
+		return s.interval
+	}
+	if due == nil {
+		return maxScanSleep
+	}
+	d := time.Until(*due)
+	if d < s.interval {
+		return s.interval
+	}
+	if d > maxScanSleep {
+		return maxScanSleep
+	}
+	return d
+}
+
+// NotifyScheduleChanged 通知调度循环"调度配置已变更(新建/更新 job)",提前唤醒重扫。
+// 非阻塞:cap=1 合并多次信号(唤醒后 runOnce 会扫全量到期任务,一次足够)。
+// 只需覆盖"最近到期可能提前"的写路径;删除/禁用只把到期推后,无需唤醒(最多早醒空扫一次)。
+func (s *Scheduler) NotifyScheduleChanged() {
+	select {
+	case s.schedWake <- struct{}{}:
+	default:
 	}
 }
 

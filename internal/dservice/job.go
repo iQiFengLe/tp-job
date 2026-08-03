@@ -62,7 +62,11 @@ func (s *JobService) Create(job *domain.Job) error {
 	job.NextRunTime = next
 	// Enabled 无 DB default(见 domain.Job tag):Create 直接写入 Go 侧真实值,RETURNING 回写一致,
 	// 不再需要"Create 后补 Update 修正零值覆盖"的补丁。
-	return s.st.Job.Create(job)
+	if err := s.st.Job.Create(job); err != nil {
+		return err
+	}
+	s.sch.NotifyScheduleChanged() // 新 job 可能把最近到期提前,唤醒自适应睡眠的调度循环
+	return nil
 }
 
 func validateJob(j *domain.Job) error {
@@ -137,7 +141,13 @@ func (s *JobService) Update(appID, id int64, fields map[string]any) error {
 			mergeRetryOpts(cur, fields) // retry_jitter/retry_max_backoff_sec → options,删临时 key
 		}
 	}
-	return s.st.Job.Update(id, fields)
+	if err := s.st.Job.Update(id, fields); err != nil {
+		return err
+	}
+	// 无条件唤醒:enabled/调度字段变化会重算 next_run(可能提前最近到期);
+	// 非调度字段更新也唤醒仅多一次空扫,省去按字段特判的维护成本。
+	s.sch.NotifyScheduleChanged()
+	return nil
 }
 
 // hasScheduleChange 判断更新是否影响调度(需重算 next_run)。含生效窗口字段:改 start_time/
