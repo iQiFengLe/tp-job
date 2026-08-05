@@ -8,6 +8,7 @@ import type {
   AppView,
   ImportPowerJobReq,
   ImportPowerJobResp,
+  InstanceStats,
   InstanceView,
   JobCreateValues,
   JobUpdateValues,
@@ -140,6 +141,8 @@ export const api = {
     ) => request<PageResult<InstanceView>>(`/api/apps/${appId}/instances${qs(params)}`),
     get: (appId: number, iid: number) =>
       request<InstanceView>(`/api/apps/${appId}/instances/${iid}`),
+    stats: (appId: number, hours = 24) =>
+      request<InstanceStats>(`/api/apps/${appId}/instances/stats${qs({ hours })}`),
     logs: (appId: number, iid: number, params: { offset?: number; limit?: number }) =>
       request<LogResult>(`/api/apps/${appId}/instances/${iid}/logs${qs(params)}`),
     stop: (appId: number, iid: number) =>

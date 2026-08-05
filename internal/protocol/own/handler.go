@@ -68,6 +68,7 @@ func ownRoutes(d Deps) []routeDef {
 		{"POST", "/apps/:appId/jobs/import-powerjob", d.importPowerJob, true}, // admin:SSRF 风险
 
 		{"GET", "/apps/:appId/instances", d.listInstances, false},
+		{"GET", "/apps/:appId/instances/stats", d.instanceStats, false}, // 静态段优先于 :iid,无冲突
 		{"GET", "/apps/:appId/instances/:iid", d.getInstance, false},
 		{"POST", "/apps/:appId/instances/:iid/stop", d.stopInstance, false},
 		{"POST", "/apps/:appId/instances/:iid/retry", d.retryInstance, false},
@@ -328,6 +329,26 @@ func (d Deps) listInstances(c *gin.Context) {
 		views = append(views, v)
 	}
 	ok(c, gin.H{"list": views, "total": total})
+}
+
+// instanceStats GET /apps/:appId/instances/stats?hours=24:窗口内按状态分组计数
+// (后端 GROUP BY,替代前端"拉最近一批实例自行聚合"——超批大小即不准)。
+// hours=0 全量;非法/超上限(8760=1 年)回退默认 24。归属由 AppScope 中间件兜 :appId,同 listInstances。
+func (d Deps) instanceStats(c *gin.Context) {
+	hours, _ := strconv.Atoi(c.DefaultQuery("hours", "24"))
+	if hours < 0 || hours > 8760 {
+		hours = 24
+	}
+	var since time.Time
+	if hours > 0 {
+		since = time.Now().Add(-time.Duration(hours) * time.Hour)
+	}
+	by, total, err := d.Store.Instance.CountByStatus(paramInt64(c, "appId"), since)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ok(c, InstanceStatsView{Total: total, ByStatus: by, WindowHours: hours})
 }
 
 func (d Deps) getInstance(c *gin.Context) {

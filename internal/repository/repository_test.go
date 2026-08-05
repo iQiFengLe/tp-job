@@ -139,3 +139,42 @@ func TestInstanceRetryDue(t *testing.T) {
 		t.Fatal("二次清应空手而归(去重)")
 	}
 }
+
+// CountByStatus:按状态分组计数 + since 窗口(trigger_time)过滤 + 跨 app 隔离。
+func TestInstanceCountByStatus(t *testing.T) {
+	st := newTestStore(t)
+	now := time.Now()
+	mk := func(appID int64, status string, trig time.Time) {
+		if err := st.Instance.Create(&domain.Instance{
+			JobID: 1, AppID: appID, Status: status, TriggerType: "manual", TriggerTime: trig,
+		}); err != nil {
+			t.Fatalf("create instance: %v", err)
+		}
+	}
+	mk(1, domain.StatusSuccess, now)
+	mk(1, domain.StatusSuccess, now)
+	mk(1, domain.StatusFailed, now)
+	mk(1, domain.StatusQueued, now.Add(-48*time.Hour)) // 24h 窗口外
+	mk(2, domain.StatusSuccess, now)                   // 跨 app,不计入
+
+	// 24h 窗口:3 条(2 success + 1 failed),窗口外 queued 与跨 app 均不计
+	by, total, err := st.Instance.CountByStatus(1, now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("CountByStatus: %v", err)
+	}
+	if total != 3 || by[domain.StatusSuccess] != 2 || by[domain.StatusFailed] != 1 {
+		t.Fatalf("窗口计数不符: total=%d by=%v", total, by)
+	}
+	if _, ok := by[domain.StatusQueued]; ok {
+		t.Fatalf("窗口外 queued 不应计入: %v", by)
+	}
+
+	// since 零值=全量:4 条
+	by, total, err = st.Instance.CountByStatus(1, time.Time{})
+	if err != nil {
+		t.Fatalf("CountByStatus 全量: %v", err)
+	}
+	if total != 4 || by[domain.StatusQueued] != 1 {
+		t.Fatalf("全量计数不符: total=%d by=%v", total, by)
+	}
+}

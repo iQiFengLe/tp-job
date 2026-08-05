@@ -315,6 +315,18 @@ curl -XPOST 'http://127.0.0.1:8080/api/apps/1/jobs/1/trigger?priority=5&instance
 | `start_time`, `end_time` | string?(RFC3339) | |
 | `duration_ms` | int64 | |
 
+#### `GET /api/apps/:appId/instances/stats`
+
+实例统计(后端 `GROUP BY status`,供管理台状态分布/成功率卡片;替代"拉一批实例前端聚合"——超批大小即不准)。
+
+查询:`hours`(统计窗口,按 `trigger_time` 过滤;默认 24,`0`=全量,非法/超 8760 回退 24)。响应 data:
+
+```json
+{ "total": 128, "by_status": { "success": 120, "failed": 5, "running": 3 }, "window_hours": 24 }
+```
+
+成功率/在飞数等组合指标由调用方按 `by_status` 自算(成功率分母=success+failed+timeout)。静态段 `/stats` 优先于 `/:iid`,无路由冲突。
+
 #### `GET /api/apps/:appId/instances/:iid`
 
 响应 data `InstanceView`(无 schedule_kind)。`:iid` 经 `GetInApp` 校验归属。不存在 404。

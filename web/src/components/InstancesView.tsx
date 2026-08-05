@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../api';
 import { PAGE_SIZE, formatDuration, formatTime, statusLabel, statusOptions, triggerTypeLabel } from '../lib';
 import { scheduleKindOptions } from '../schedule';
-import type { InstanceView } from '../types';
+import type { InstanceStats, InstanceView } from '../types';
 import AppGate from './AppGate';
 import InstanceDetailDrawer from './InstanceDetailDrawer';
 import LogsDrawer from './LogsDrawer';
@@ -48,8 +48,8 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
   const [size, setSize] = useState(PAGE_SIZE);
   const [loading, setLoading] = useState(false);
   const [filters, setFilters] = useState<{ job_id?: number; status?: string }>({});
-  // 状态分布用"最近一批"实例前端聚合,零后端改动(语义=近期概览,对监控仪表盘足够)
-  const [stats, setStats] = useState<InstanceView[]>([]);
+  // 状态分布/成功率走后端 GROUP BY 统计接口(近 24h 窗口全量,替代旧版"拉最近 100 条前端聚合"——超批大小即不准)
+  const [stats, setStats] = useState<InstanceStats | null>(null);
   const [logLines, setLogLines] = useState<string[]>([]);
   const [logTitle, setLogTitle] = useState('');
   const [logOpen, setLogOpen] = useState(false);
@@ -74,12 +74,11 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
     }
   };
 
-  // 取最近一批实例用于状态分布/成功率,独立于列表分页与筛选(始终代表应用整体)。
+  // 取近 24h 状态分组计数,独立于列表分页与筛选(始终代表应用整体)。
   const loadStats = async () => {
     if (!props.appId) return;
     try {
-      const data = await api.instances.list(props.appId, { page: 1, size: 100 });
-      setStats(data.list || []);
+      setStats(await api.instances.stats(props.appId, 24));
     } catch {
       // 分布条非关键,失败静默(列表请求已会报错)
     }
@@ -156,11 +155,8 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
     loadStats();
   };
 
-  // 状态分布聚合 + 成功率(终态中 success 占比,分母=success+failed+timeout)
-  const counts = stats.reduce<Record<string, number>>((acc, ins) => {
-    acc[ins.status] = (acc[ins.status] || 0) + 1;
-    return acc;
-  }, {});
+  // 状态分布计数(后端窗口内全量)+ 成功率(终态中 success 占比,分母=success+failed+timeout)
+  const counts = stats?.by_status ?? {};
   const success = counts.success || 0;
   const failed = counts.failed || 0;
   const timeout = counts.timeout || 0;
@@ -253,9 +249,9 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
           tint="#ff4d4f"
           loading={loading}
         />
-        <StatCard label="近期实例" value={stats.length} hint={`最近 ${stats.length} 条取样`} icon={<UnorderedListOutlined />} tint="#722ed1" loading={loading} />
+        <StatCard label="近期实例" value={stats?.total ?? 0} hint="近 24 小时触发" icon={<UnorderedListOutlined />} tint="#722ed1" loading={loading} />
       </div>
-      <StatusDistribution counts={counts} note={`近 ${stats.length} 条实例的状态分布`} />
+      <StatusDistribution counts={counts} note="近 24 小时实例的状态分布" />
       <SectionCard
         title="实例列表"
         sub={`共 ${total} 条`}

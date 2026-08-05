@@ -194,6 +194,13 @@ export interface InstanceView {
 
 // ===== 日志 =====
 
+// 实例统计:后端 GROUP BY 的窗口内状态分组计数(替代拉一批实例前端聚合——超批大小即不准)。
+export interface InstanceStats {
+  total: number;
+  by_status: Record<string, number>;
+  window_hours: number; // 统计窗口(小时,按 trigger_time;0=全量)
+}
+
 // 实例日志:按 root 聚合的原始行(worker 上报 + 调度埋点),前端原样渲染。
 export interface LogResult {
   lines: string[];

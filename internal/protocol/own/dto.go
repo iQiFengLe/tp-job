@@ -173,6 +173,14 @@ type SetInstancePriorityReq struct {
 	Priority int `json:"priority"`
 }
 
+// InstanceStatsView 实例统计:窗口内按状态分组计数 + 总数(后端 GROUP BY,
+// 替代前端拉一批实例自行聚合——超批大小即不准)。成功率/在飞数由前端按 by_status 组合。
+type InstanceStatsView struct {
+	Total       int64            `json:"total"`
+	ByStatus    map[string]int64 `json:"by_status"`
+	WindowHours int              `json:"window_hours"` // 统计窗口(小时,按 trigger_time 过滤;0=全量)
+}
+
 // ===== Worker(在线节点,读 workerreg 内存注册表)=====
 
 // WorkerView 在线 worker 视图。workerreg 不入库,此为内存快照。

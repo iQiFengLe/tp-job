@@ -226,6 +226,7 @@ compose 经 `config.release.yaml` 设 release + 登录限流;镜像内 `//go:emb
 | POST/GET/PUT/DELETE | `/api/apps/:appId/jobs[/:id]` | job CRUD |
 | POST | `/api/apps/:appId/jobs/:id/trigger` | 手动触发 |
 | GET | `/api/apps/:appId/instances` | 实例列表(按 job_id/status 过滤) |
+| GET | `/api/apps/:appId/instances/stats` | 实例统计(按状态分组计数,`hours` 窗口默认 24) |
 | GET | `/api/apps/:appId/instances/:iid/logs` | 实例日志(按行 offset/limit 分页) |
 | GET | `/api/apps/:appId/workers` | 在线 worker 列表(读内存注册表) |
 | POST | `/worker/heartbeat`、`/worker/instances/:iid/{status,logs}` | http worker 协议(无鉴权) |

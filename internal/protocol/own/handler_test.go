@@ -305,3 +305,55 @@ func TestOwnInstanceStopRetry(t *testing.T) {
 		t.Fatalf("跨 app stop 应 404, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+// instanceStats GET .../instances/stats:静态段 /stats 不被 :iid 吞掉;默认 24h 窗口分组计数;
+// hours=0 全量;非法 hours 回退 24;跨 app 实例不计入。
+func TestOwnInstanceStats(t *testing.T) {
+	d, st := newDeps(t)
+	req(t, "POST", "/api/apps", CreateAppReq{AppName: "a", Password: "p"}, d) // app 1
+	req(t, "POST", "/api/apps", CreateAppReq{AppName: "b", Password: "p"}, d) // app 2
+
+	now := time.Now()
+	mk := func(appID int64, status string, trig time.Time) {
+		_ = st.Instance.Create(&domain.Instance{JobID: 1, AppID: appID, Status: status, TriggerType: "manual", TriggerTime: trig})
+	}
+	mk(1, domain.StatusSuccess, now)
+	mk(1, domain.StatusSuccess, now)
+	mk(1, domain.StatusFailed, now)
+	mk(1, domain.StatusQueued, now.Add(-48*time.Hour)) // 窗口外
+	mk(2, domain.StatusRunning, now)                   // 跨 app
+
+	// 默认 24h 窗口
+	w := req(t, "GET", "/api/apps/1/instances/stats", nil, d)
+	if w.Code != http.StatusOK {
+		t.Fatalf("stats 应 200, got %d: %s", w.Code, w.Body.String())
+	}
+	data := bodyData(t, w)["data"].(map[string]any)
+	if data["total"].(float64) != 3 || data["window_hours"].(float64) != 24 {
+		t.Fatalf("默认窗口统计不符: %+v", data)
+	}
+	by := data["by_status"].(map[string]any)
+	if by["success"].(float64) != 2 || by["failed"].(float64) != 1 {
+		t.Fatalf("分组计数不符: %+v", by)
+	}
+	if _, ok := by["queued"]; ok {
+		t.Fatalf("窗口外 queued 不应计入: %+v", by)
+	}
+	if _, ok := by["running"]; ok {
+		t.Fatalf("跨 app running 不应计入: %+v", by)
+	}
+
+	// hours=0 全量
+	w = req(t, "GET", "/api/apps/1/instances/stats?hours=0", nil, d)
+	data = bodyData(t, w)["data"].(map[string]any)
+	if data["total"].(float64) != 4 || data["window_hours"].(float64) != 0 {
+		t.Fatalf("全量统计不符: %+v", data)
+	}
+
+	// 非法 hours 回退 24
+	w = req(t, "GET", "/api/apps/1/instances/stats?hours=-5", nil, d)
+	data = bodyData(t, w)["data"].(map[string]any)
+	if data["window_hours"].(float64) != 24 || data["total"].(float64) != 3 {
+		t.Fatalf("非法 hours 应回退 24h 窗口: %+v", data)
+	}
+}

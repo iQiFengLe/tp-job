@@ -194,6 +194,33 @@ func (s InstanceStore) UpdatePriority(id int64, priority int) (int64, error) {
 	return res.RowsAffected, res.Error
 }
 
+// statusCountRow GROUP BY status 的计数行(CountByStatus 专用)。
+type statusCountRow struct {
+	Status string
+	Count  int64
+}
+
+// CountByStatus 统计 app 下实例按状态分组的计数,返回 by_status + total。
+// since 非零时仅统计 trigger_time >= since 的窗口(管理端"近 N 小时"概览);零值=全量。
+// 供实例统计接口,替代前端"拉最近一批实例自行聚合"(超批大小即不准)。只读查询,无事务。
+func (s InstanceStore) CountByStatus(appID int64, since time.Time) (map[string]int64, int64, error) {
+	q := s.db.Model(&domain.Instance{}).Where("app_id = ?", appID)
+	if !since.IsZero() {
+		q = q.Where("trigger_time >= ?", since)
+	}
+	var rows []statusCountRow
+	if err := q.Select("status, COUNT(*) AS count").Group("status").Scan(&rows).Error; err != nil {
+		return nil, 0, err
+	}
+	by := make(map[string]int64, len(rows))
+	var total int64
+	for _, r := range rows {
+		by[r.Status] = r.Count
+		total += r.Count
+	}
+	return by, total, nil
+}
+
 // ListRetryDue failed/timeout 且 next_retry_time 到期的实例,供 RetryPump 扫描(两者皆可重试)。
 func (s InstanceStore) ListRetryDue(now time.Time, limit int) ([]domain.Instance, error) {
 	var list []domain.Instance
