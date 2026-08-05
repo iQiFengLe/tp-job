@@ -238,7 +238,7 @@ go build -buildvcs=false ./... && go vet -buildvcs=false ./... && go test -build
 cd web && npm run build      # 前端门槛:tsc + vite
 ```
 
-- 表结构由 **goose 版本化迁移**管理(SQL 内置于二进制,`internal/repository/migrations/{sqlite,mysql}` 按驱动分目录,见 `migrate.go`)。服务启动时自动 `Up` 到最新版本——从旧版升级时既有 AutoMigrate 库会被**幂等接管**(`CREATE TABLE IF NOT EXISTS`,既有表静默跳过、首次登记版本),无需手动干预、无需 drop 库。后续 schema 变更(加/改/删列、改索引——AutoMigrate 做不到的)走增量迁移脚本。sqlite 侧由 `TestSchemaParitySQLite` 逐字守门防漂移;⚠ mysql baseline 为手写类型映射、未连实例校验(无自动守门),全新 mysql 部署建议首启后用 `SHOW CREATE TABLE` 逐表核对。**升级前仍务必备份生产数据**——本项目不提供 down 回滚,回退靠备份恢复。
+- 表结构由 **goose 版本化迁移**管理(SQL 内置于二进制,`internal/repository/migrations/{sqlite,mysql}` 按驱动分目录,见 `migrate.go`)。服务启动时自动 `Up` 到最新版本——从旧版升级时既有 AutoMigrate 库会被**幂等接管**(`CREATE TABLE IF NOT EXISTS`,既有表静默跳过、首次登记版本),无需手动干预、无需 drop 库。后续 schema 变更(加/改/删列、改索引——AutoMigrate 做不到的)走增量迁移脚本。sqlite 侧由 `TestSchemaParitySQLite` 逐字守门防漂移;mysql 侧由 `TestSchemaParityMySQL` 连真实实例(CI 的 mysql:8 service,本地设 `TP_JOB_TEST_MYSQL_DSN` 可复跑)对比 information_schema 视图守门,双驱动 parity 均有自动防线。**升级前仍务必备份生产数据**——本项目不提供 down 回滚,回退靠备份恢复。
 - 调度器/reaper/retry 单测见 `internal/dispatch`;权限矩阵集成测试见 `internal/protocol/own`。
 
 ## 声明

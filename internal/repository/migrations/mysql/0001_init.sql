@@ -6,8 +6,9 @@
 -- Size=64,Size>32 走 bigint)、int8→tinyint、bool→boolean、gorm:"type:text"→text
 -- (getSchemaCustomType 原样透传 type 标签;仅裸 string 才是 longtext)、time.Time→datetime(3)。
 -- `enabled` 刻意无 DEFAULT(同 sqlite 版,见 domain/job.go:46)。
--- ⚠ 未连真实 mysql 实例逐字校验,亦无 mysql parity 自动守门(sqlite 侧由 TestSchemaParitySQLite
--- 逐字守门,mysql 仅靠本注释的人工映射)。全新 mysql 部署建议首启后用 SHOW CREATE TABLE 逐表核对。
+-- parity 守门:TestSchemaParityMySQL 连真实 mysql(CI 经 mysql:8 service 注入
+-- TP_JOB_TEST_MYSQL_DSN)对比本 baseline 与 AutoMigrate 产物的 information_schema 视图,
+-- 列/索引/类型/默认值漂移即 CI 红(本地未设 DSN 时 skip,sqlite 侧由 TestSchemaParitySQLite 守门)。
 
 CREATE TABLE IF NOT EXISTS `admin_user` (
   `id` bigint NOT NULL AUTO_INCREMENT,

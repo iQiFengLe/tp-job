@@ -9,6 +9,21 @@ jobs:
   ci:
     name: Build & test (web → go)
     runs-on: ubuntu-latest
+    services:
+      # mysql parity 守门(TestSchemaParityMySQL)依赖真实 mysql 实例;
+      # 本地跑 go test 未设 TP_JOB_TEST_MYSQL_DSN 时该用例 skip,CI 强制执行。
+      mysql:
+        image: mysql:8
+        env:
+          MYSQL_ROOT_PASSWORD: tpjob_test
+          MYSQL_DATABASE: tpjob_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -ptpjob_test --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
     steps:
       - uses: actions/checkout@v4
 
@@ -31,4 +46,8 @@ jobs:
           cache: true
       - run: go build -buildvcs=false ./...
       - run: go vet -buildvcs=false ./...
+      # TP_JOB_TEST_MYSQL_DSN 指向上面的 mysql service:启用 TestSchemaParityMySQL。
+      # ⚠ 该用例会 DROP 目标库全部表,必须指向这里的一次性测试库。
       - run: go test -buildvcs=false ./...
+        env:
+          TP_JOB_TEST_MYSQL_DSN: "root:tpjob_test@tcp(127.0.0.1:3306)/tpjob_test?charset=utf8mb4&parseTime=True&loc=Local"
