@@ -1148,3 +1148,45 @@ func TestManualDispatcherNoHeadOfLineBlocking(t *testing.T) {
 		return err == nil && ins.Status == domain.StatusWaitingReceive
 	}, "Job B 不应被满载的 Job A 队头阻塞")
 }
+
+// fix_delay 自动调度实例排队超时置 skipped 后,必须重算 next_run_time 避免任务永久停摆。
+func TestFixDelaySkippedReschedulesNextRun(t *testing.T) {
+	st := newTestStore(t)
+	reg := workerreg.New(time.Minute, nil)
+	il := instancelog.New(t.TempDir(), 0)
+	sch := NewScheduler(st, New(reg, time.Second), il, 50*time.Millisecond, discardLog(), NoopCallbackBuilder{})
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
+	job := &domain.Job{
+		AppID: 1, Name: "fd", ExecuteType: "http",
+		ScheduleKind: "fix_delay", ScheduleExpr: "5000",
+		MaxConcurrency: 1, MaxWaitSeconds: 1, Enabled: true,
+		NextRunTime: nil, // 模拟 execute() 已将 fix_delay 游标置 nil 等待本实例终态
+	}
+	if err := st.Job.Create(job); err != nil {
+		t.Fatal(err)
+	}
+	ins := &domain.Instance{
+		JobID: job.ID, AppID: 1, Status: domain.StatusQueued,
+		TriggerType: "auto", TriggerTime: time.Now().Add(-5 * time.Second),
+	}
+	if err := st.Instance.Create(ins); err != nil {
+		t.Fatal(err)
+	}
+
+	sch.skipOverdueQueued(time.Now())
+
+	gotIns, err := st.Instance.Get(ins.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotIns.Status != domain.StatusSkipped {
+		t.Fatalf("排队超时实例应置 skipped, got %s", gotIns.Status)
+	}
+	gotJob, err := st.Job.Get(1, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotJob.NextRunTime == nil {
+		t.Fatal("fix_delay 实例置 skipped 后应重算 next_run_time,不应永久停摆为 nil")
+	}
+}

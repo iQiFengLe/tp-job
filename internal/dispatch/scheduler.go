@@ -1161,6 +1161,7 @@ func (s *Scheduler) skipOverdueQueued(now time.Time) {
 		}
 		s.appendLogRaw(&ins, "STATUS", "warn", "排队等待超时→skipped: "+reason)
 		s.removePending(ins.ID)
+		s.OnInstanceTerminal(&ins)
 	}
 }
 
