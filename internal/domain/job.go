@@ -57,10 +57,11 @@ type Job struct {
 
 func (Job) TableName() string { return "job" }
 
-// JobOptions Job.Options 的 JSON 结构(可扩展,当前仅重试退避相关)。
+// JobOptions Job.Options 的 JSON 结构(可扩展:重试退避 + 默认回调头)。
 type JobOptions struct {
-	RetryJitter        string `json:"retry_jitter,omitempty"`         // 抖动范围 "min:max"(如 "0.5:1");空=不抖动。语义:最终间隔=退避值×random[min,max]
-	RetryMaxBackoffSec int    `json:"retry_max_backoff_sec,omitempty"` // 退避上限(秒);0=默认 30min
+	RetryJitter        string            `json:"retry_jitter,omitempty"`         // 抖动范围 "min:max"(如 "0.5:1");空=不抖动。语义:最终间隔=退避值×random[min,max]
+	RetryMaxBackoffSec int               `json:"retry_max_backoff_sec,omitempty"` // 退避上限(秒);0=默认 30min
+	CallbackHeaders    map[string]string `json:"callback_headers,omitempty"`      // 任务级默认回调 HTTP Headers
 }
 
 // ParseOptions 解析 Options JSON;空/非法兜底零值(不阻断重试)。

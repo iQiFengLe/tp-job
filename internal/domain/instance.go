@@ -84,9 +84,22 @@ type Instance struct {
 	DurationMS  int64      `json:"duration_ms,omitempty"`
 	CreatedAt   time.Time  `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt   time.Time  `gorm:"autoUpdateTime" json:"updated_at"` // 最后更新时间
+
+	// —— 进度与实例级回调头(0002 增量列,追加在末尾保证 SQLite/MySQL 列序与 AutoMigrate 一致)——
+	Progress        float64 `gorm:"default:0" json:"progress"`
+	ProgressMessage string  `gorm:"type:text" json:"progress_message,omitempty"`
+	CallbackHeaders string  `gorm:"type:text" json:"-"` // JSON map[string]string;实例级回调头覆盖,永不序列化外泄
 }
 
 func (Instance) TableName() string { return "job_instance" }
+
+// ParseCallbackHeaders 解析实例级回调头覆盖 JSON;空/非法兜底 nil。
+func (ins *Instance) ParseCallbackHeaders() map[string]string {
+	if ins == nil {
+		return nil
+	}
+	return DecodeCallbackHeaders(ins.CallbackHeaders)
+}
 
 // RootOf 计算"归属首个实例 id":实例自身为 root(RootInstanceID==0)时返回自己的 ID,否则沿用。
 // 重试创建新实例时:NewInstance.RootInstanceID = RootOf(原实例)——永远指向链首,非上个。

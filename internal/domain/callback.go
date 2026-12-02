@@ -28,6 +28,9 @@ type Callback struct {
 
 	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt time.Time `gorm:"autoUpdateTime;index:idx_cb_purge,priority:2" json:"updated_at"`
+
+	// 0002 增量列:事件瞬间合并后的回调 HTTP Headers JSON 快照,追加在末尾保证列序对齐。
+	Headers string `gorm:"type:text" json:"-"`
 }
 
 func (Callback) TableName() string { return "instance_callback" }
