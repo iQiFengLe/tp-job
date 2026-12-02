@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -176,5 +177,120 @@ func TestInstanceCountByStatus(t *testing.T) {
 	}
 	if total != 4 || by[domain.StatusQueued] != 1 {
 		t.Fatalf("全量计数不符: total=%d by=%v", total, by)
+	}
+}
+
+func TestInstanceGetLatestByRootAndListRoot(t *testing.T) {
+	st := newTestStore(t)
+	now := time.Now()
+	root := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusFailed, TriggerTime: now}
+	if err := st.Instance.Create(root); err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+	// 尚未重试: GetLatestByRoot 与 List(RootID) 均应包含根实例自身
+	got, err := st.Instance.GetLatestByRoot(root.ID)
+	if err != nil || got.ID != root.ID {
+		t.Fatalf("未重试时应返根实例 %d, got=%v err=%v", root.ID, got, err)
+	}
+	list, total, err := st.Instance.List(InstanceFilter{AppID: 1, RootID: root.ID, Page: 1, Size: 10})
+	if err != nil || total != 1 || len(list) != 1 || list[0].ID != root.ID {
+		t.Fatalf("List(RootID) 应含根实例: total=%d list=%v err=%v", total, list, err)
+	}
+
+	// 追加两次重试
+	r1 := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusFailed, RetryIndex: 1, RootInstanceID: root.ID, TriggerTime: now.Add(time.Second)}
+	r2 := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusRunning, RetryIndex: 2, RootInstanceID: root.ID, TriggerTime: now.Add(2 * time.Second)}
+	if err := st.Instance.Create(r1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Instance.Create(r2); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err = st.Instance.GetLatestByRoot(root.ID)
+	if err != nil || got.ID != r2.ID {
+		t.Fatalf("多次重试应返最新 %d, got=%v err=%v", r2.ID, got, err)
+	}
+	list, total, err = st.Instance.List(InstanceFilter{AppID: 1, RootID: root.ID, Page: 1, Size: 10})
+	if err != nil || total != 3 || len(list) != 3 {
+		t.Fatalf("List(RootID) 应返回整条链 3 条, got total=%d len=%d err=%v", total, len(list), err)
+	}
+	if _, err := st.Instance.GetLatestByRoot(0); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Errorf("rootID=0 应返 ErrRecordNotFound, got %v", err)
+	}
+	if _, err := st.Instance.GetLatestByRoot(99999); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Errorf("不存在 rootID 应返 ErrRecordNotFound, got %v", err)
+	}
+}
+
+func TestInstanceUpdateProgressWithCallback(t *testing.T) {
+	st := newTestStore(t)
+	ins := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusRunning, TriggerTime: time.Now()}
+	if err := st.Instance.Create(ins); err != nil {
+		t.Fatal(err)
+	}
+
+	msg1 := "step 1"
+	res1 := `{"k":1}`
+	now := time.Now()
+	build := func(latest *domain.Instance) *domain.Callback {
+		return &domain.Callback{
+			JobID: latest.JobID, AppID: latest.AppID, EventStatus: domain.CallbackEventProgress,
+			URL: "http://cb", Payload: "{}", State: domain.CallbackPending, NextRetryAt: &now,
+		}
+	}
+	rows, err := st.Instance.UpdateProgressWithCallback(ins.ID, 42.5, &msg1, &res1, build)
+	if err != nil || rows != 1 {
+		t.Fatalf("UpdateProgressWithCallback 应更新 1 行, rows=%d err=%v", rows, err)
+	}
+	got, _ := st.Instance.Get(ins.ID)
+	if got.Progress != 42.5 || got.ProgressMessage != "step 1" || got.Result != `{"k":1}` {
+		t.Fatalf("进度字段不符: %+v", got)
+	}
+	var cbCount int64
+	st.DB.Model(&domain.Callback{}).Where("instance_id = ?", ins.ID).Count(&cbCount)
+	if cbCount != 1 {
+		t.Fatalf("应写入 1 条回调, got %d", cbCount)
+	}
+
+	// nil 指针不覆盖已有 progress_message / result
+	rows, err = st.Instance.UpdateProgressWithCallback(ins.ID, 60.125, nil, nil, nil)
+	if err != nil || rows != 1 {
+		t.Fatalf("二次进度更新应成功: rows=%d err=%v", rows, err)
+	}
+	got, _ = st.Instance.Get(ins.ID)
+	if got.Progress != 60.125 || got.ProgressMessage != "step 1" || got.Result != `{"k":1}` {
+		t.Fatalf("nil 不应擦除旧字段: %+v", got)
+	}
+
+	// 终态守护: success 后不再更新进度也不插回调
+	if err := st.Instance.UpdateResult(ins.ID, domain.StatusSuccess, "done"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = st.Instance.UpdateProgressWithCallback(ins.ID, 99, &msg1, nil, build)
+	if err != nil || rows != 0 {
+		t.Fatalf("终态后应拒绝更新进度: rows=%d err=%v", rows, err)
+	}
+	st.DB.Model(&domain.Callback{}).Where("instance_id = ?", ins.ID).Count(&cbCount)
+	if cbCount != 1 {
+		t.Fatalf("终态后不应新增回调, got %d", cbCount)
+	}
+}
+
+func TestInstanceUpdateResultWithProgressAndCallback(t *testing.T) {
+	st := newTestStore(t)
+	ins := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusWaitingReceive, TriggerTime: time.Now()}
+	if err := st.Instance.Create(ins); err != nil {
+		t.Fatal(err)
+	}
+	p := 88.125
+	msg := "almost"
+	rows, err := st.Instance.UpdateResultWithProgressAndCallback(ins.ID, domain.StatusRunning, "working", &p, &msg, nil)
+	if err != nil || rows != 1 {
+		t.Fatalf("UpdateResultWithProgressAndCallback 应更新 1 行: rows=%d err=%v", rows, err)
+	}
+	got, _ := st.Instance.Get(ins.ID)
+	if got.Status != domain.StatusRunning || got.Progress != 88.125 || got.ProgressMessage != "almost" || got.Result != "working" {
+		t.Fatalf("状态与进度落库不符: %+v", got)
 	}
 }

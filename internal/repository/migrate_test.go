@@ -1,6 +1,8 @@
 package repository
 
 import (
+	"fmt"
+	"io/fs"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -14,35 +16,69 @@ import (
 
 var wsRe = regexp.MustCompile(`\s+`)
 
-// normalizeSQL 归一化 sqlite_master 的 sql:去掉 IF NOT EXISTS(baseline 特有)、压缩空白。
-// 使 baseline 的 "CREATE TABLE IF NOT EXISTS" 与 AutoMigrate 的 "CREATE TABLE" 对齐后可逐字对比。
+// normalizeSQL 归一化 sqlite_master 索引定义:去掉 IF NOT EXISTS、压缩空白。
 func normalizeSQL(s string) string {
 	s = strings.TrimSpace(wsRe.ReplaceAllString(s, " "))
-	s = strings.ReplaceAll(s, "CREATE TABLE IF NOT EXISTS", "CREATE TABLE")
 	s = strings.ReplaceAll(s, "CREATE UNIQUE INDEX IF NOT EXISTS", "CREATE UNIQUE INDEX")
 	s = strings.ReplaceAll(s, "CREATE INDEX IF NOT EXISTS", "CREATE INDEX")
 	return s
 }
 
-// dumpSchema 查询 db 的 sqlite_master,返回归一化后的 schema 描述(每行 "type|name|sql")。
-// 排除 sqlite_*(含 sqlite_sequence)与 goose_db_version。按 (type,name) 排序,保证两侧可逐行对比。
+// normalizeSQLiteDefault 规范化 PRAGMA table_info 的 dflt_value(SQLite 对字符串默认值的单双引号可能不同)。
+func normalizeSQLiteDefault(v *string) string {
+	if v == nil {
+		return "<NULL>"
+	}
+	s := strings.TrimSpace(*v)
+	if len(s) >= 2 && ((s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"')) {
+		return "'" + s[1:len(s)-1] + "'"
+	}
+	return s
+}
+
+// dumpSchema 语义导出 sqlite 业务表结构(列序/类型/非空/默认值/主键 + 索引定义),
+// 排除 sqlite_* 与 goose_db_version。与 migrate_mysql_test.go 同构:支持 0002+ ALTER TABLE
+// 增量迁移后仍与 GORM AutoMigrate 保持精确的列级与索引级一致性守门。
 func dumpSchema(t *testing.T, db *gorm.DB) string {
 	t.Helper()
-	type row struct {
-		Type string
+	var tables []string
+	if err := db.Raw(`SELECT name FROM sqlite_master
+		WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'goose_db_version'
+		ORDER BY name`).Scan(&tables).Error; err != nil {
+		t.Fatalf("list sqlite tables: %v", err)
+	}
+	var b strings.Builder
+	type colInfo struct {
+		CID       int     `gorm:"column:cid"`
+		Name      string  `gorm:"column:name"`
+		Type      string  `gorm:"column:type"`
+		NotNull   int     `gorm:"column:notnull"`
+		DfltValue *string `gorm:"column:dflt_value"`
+		PK        int     `gorm:"column:pk"`
+	}
+	for _, tbl := range tables {
+		var cols []colInfo
+		if err := db.Raw("PRAGMA table_info(`" + tbl + "`)").Scan(&cols).Error; err != nil {
+			t.Fatalf("PRAGMA table_info(%s): %v", tbl, err)
+		}
+		for _, c := range cols {
+			b.WriteString(fmt.Sprintf("col|%s|%d|%s|%s|%d|%s|%d\n",
+				tbl, c.CID, c.Name, strings.ToLower(strings.TrimSpace(c.Type)),
+				c.NotNull, normalizeSQLiteDefault(c.DfltValue), c.PK))
+		}
+	}
+	type idxRow struct {
 		Name string
 		SQL  string
 	}
-	var rows []row
-	if err := db.Raw(`SELECT type, name, sql FROM sqlite_master
-		WHERE type IN ('table','index') AND sql IS NOT NULL
-		AND name NOT LIKE 'sqlite_%' AND name != 'goose_db_version'
-		ORDER BY type, name`).Scan(&rows).Error; err != nil {
-		t.Fatalf("dump sqlite_master: %v", err)
+	var idxs []idxRow
+	if err := db.Raw(`SELECT name, sql FROM sqlite_master
+		WHERE type = 'index' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+		ORDER BY name`).Scan(&idxs).Error; err != nil {
+		t.Fatalf("list sqlite indexes: %v", err)
 	}
-	var b strings.Builder
-	for _, r := range rows {
-		b.WriteString(r.Type + "|" + r.Name + "|" + normalizeSQL(r.SQL) + "\n")
+	for _, r := range idxs {
+		b.WriteString("idx|" + r.Name + "|" + normalizeSQL(r.SQL) + "\n")
 	}
 	return b.String()
 }
@@ -62,7 +98,7 @@ func newDumpDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-// autoMigrateAll 在 db 上 AutoMigrate 全部 domain 表(模拟旧二进制的建表路径)。
+// autoMigrateAll 在 db 上 AutoMigrate 全部 domain 表。
 func autoMigrateAll(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	if err := db.AutoMigrate(&domain.App{}, &domain.Job{}, &domain.Instance{}, &domain.Callback{}, &domain.AdminUser{}); err != nil {
@@ -70,9 +106,24 @@ func autoMigrateAll(t *testing.T, db *gorm.DB) {
 	}
 }
 
-// TestSchemaParitySQLite 守门:goose baseline 建出的 schema 必须与 GORM AutoMigrate 产物逐字等价。
-// 既有 AutoMigrate 库靠 baseline 幂等接管(IF NOT EXISTS 跳过)——若两者不一致,接管后老库与新库
-// schema 静默漂移 → 运行时错误。此测试是 baseline 漂移的唯一防线。
+// initBaselineV1 用 0001_init.sql 建出“老版本 AutoMigrate 库”(不含 goose_db_version 与 0002 新增列),
+// 供 TestMigrateAdoptsExistingLib 验证接管老库并增量升级到最新版。
+func initBaselineV1(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	raw, err := fs.ReadFile(migrationsFS, "migrations/sqlite/0001_init.sql")
+	if err != nil {
+		t.Fatalf("read 0001_init.sql: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB(): %v", err)
+	}
+	if _, err := sqlDB.Exec(string(raw)); err != nil {
+		t.Fatalf("exec 0001_init.sql: %v", err)
+	}
+}
+
+// TestSchemaParitySQLite 守门:goose 全量迁移建出的 schema 必须与 GORM AutoMigrate 产物语义等价。
 func TestSchemaParitySQLite(t *testing.T) {
 	a := newDumpDB(t)
 	autoMigrateAll(t, a)
@@ -85,12 +136,11 @@ func TestSchemaParitySQLite(t *testing.T) {
 	got := dumpSchema(t, b)
 
 	if want != got {
-		t.Fatalf("baseline 与 AutoMigrate 产物不一致(schema 漂移!):\n--- AutoMigrate ---\n%s\n--- migrateUp ---\n%s\n", want, got)
+		t.Fatalf("migrations 与 AutoMigrate 产物不一致(schema 漂移!):\n--- AutoMigrate ---\n%s\n--- migrateUp ---\n%s\n", want, got)
 	}
 }
 
-// TestMigrateIdempotent 幂等性:同一库连跑两次 migrateUp,schema 应保持不变
-// (第二次全是 IF NOT EXISTS 跳过)。覆盖"全新库重启"与"无增量时重复启动"。
+// TestMigrateIdempotent 幂等性:同一库连跑两次 migrateUp,schema 应保持不变。
 func TestMigrateIdempotent(t *testing.T) {
 	db := newDumpDB(t)
 	if err := migrateUp(db); err != nil {
@@ -106,15 +156,14 @@ func TestMigrateIdempotent(t *testing.T) {
 	}
 }
 
-// TestMigrateAdoptsExistingLib 接管既有 AutoMigrate 库:先 AutoMigrate 建表 + 写数据
-// (模拟旧二进制),再 migrateUp(模拟升级到 goose 版)。数据不丢、表结构对齐 AutoMigrate 产物。
+// TestMigrateAdoptsExistingLib 接管既有 0001 老库并增量升级到最新版本:数据不丢、结构对齐最新 AutoMigrate。
 func TestMigrateAdoptsExistingLib(t *testing.T) {
 	db := newDumpDB(t)
-	autoMigrateAll(t, db) // 旧二进制建表
+	initBaselineV1(t, db) // 模拟旧版本(0001 结构、无 goose_db_version)
 	if err := db.Create(&domain.App{AppName: "adopt-test", Password: "x", Status: 1}).Error; err != nil {
 		t.Fatalf("create app: %v", err)
 	}
-	if err := migrateUp(db); err != nil { // 新二进制接管
+	if err := migrateUp(db); err != nil { // 新二进制接管并执行 0002 增量
 		t.Fatalf("migrateUp 接管既有库: %v", err)
 	}
 	var n int64
@@ -129,6 +178,6 @@ func TestMigrateAdoptsExistingLib(t *testing.T) {
 	autoMigrateAll(t, ref)
 	want := dumpSchema(t, ref)
 	if got != want {
-		t.Fatalf("接管后 schema 与 AutoMigrate 产物不一致:\n--- AutoMigrate ---\n%s\n--- 接管后 ---\n%s\n", want, got)
+		t.Fatalf("接管升级后 schema 与 AutoMigrate 产物不一致:\n--- AutoMigrate ---\n%s\n--- 接管后 ---\n%s\n", want, got)
 	}
 }

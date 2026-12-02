@@ -24,6 +24,20 @@ func (s InstanceStore) Get(id int64) (*domain.Instance, error) {
 	return &ins, nil
 }
 
+// GetLatestByRoot 按逻辑触发链首 rootID 查该重试链最新实例(包含链首自身:root_instance_id=0 的首实例)。
+// 同链实例按自增主键 ID 排序即时间序,取 id 最大者。rootID<=0 返回 gorm.ErrRecordNotFound。
+func (s InstanceStore) GetLatestByRoot(rootID int64) (*domain.Instance, error) {
+	if rootID <= 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var ins domain.Instance
+	if err := s.db.Where("id = ? OR root_instance_id = ?", rootID, rootID).
+		Order("id DESC").First(&ins).Error; err != nil {
+		return nil, err
+	}
+	return &ins, nil
+}
+
 // MarkDispatched 实例派发成功:置 waiting_receive + 绑定承接 worker + start_time。
 //
 // 终态守护:若实例已被并发置终态(stop/cancel 或 worker /run 回报终态),则不覆盖回 waiting_receive,
@@ -76,7 +90,7 @@ func (s InstanceStore) List(f InstanceFilter) ([]domain.Instance, int64, error) 
 		q = q.Where("status IN ?", f.StatusIn)
 	}
 	if f.RootID > 0 {
-		q = q.Where("root_instance_id = ?", f.RootID)
+		q = q.Where("(id = ? OR root_instance_id = ?)", f.RootID, f.RootID)
 	}
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -374,13 +388,63 @@ func (s InstanceStore) MarkDispatchedWithCallback(id int64, workerAddress string
 // 始终走事务(即便 build==nil)以返回真实 RowsAffected——reaper/recover 据此判断实例是否已被并发终结,
 // 不能早返回到不返回 rows 的 UpdateResult 快路径。
 func (s InstanceStore) UpdateResultWithCallback(id int64, status, result string, build func(latest *domain.Instance) *domain.Callback) (int64, error) {
+	return s.UpdateResultWithProgressAndCallback(id, status, result, nil, nil, build)
+}
+
+// UpdateResultWithProgressAndCallback 写状态/结果并可选附带进度与进度说明(终态守护);
+// rows>0 且 build(latest) 非 nil 时同事务插入回调。
+func (s InstanceStore) UpdateResultWithProgressAndCallback(id int64, status, result string, progress *float64, progressMsg *string, build func(latest *domain.Instance) *domain.Callback) (int64, error) {
 	var rows int64
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		fields := resultFields(status, result)
+		if progress != nil {
+			fields["progress"] = *progress
+		}
+		if progressMsg != nil {
+			fields["progress_message"] = *progressMsg
+		}
 		if domain.StatusTerminal(status) {
 			if now, ok := fields["end_time"].(time.Time); ok {
 				fields["duration_ms"] = s.durationMillisFor(tx, id, now)
 			}
+		}
+		res := tx.Model(&domain.Instance{}).
+			Where("id = ? AND status NOT IN ?", id, domain.TerminalStatuses()).
+			Updates(fields)
+		if res.Error != nil {
+			return res.Error
+		}
+		rows = res.RowsAffected
+		if rows == 0 || build == nil {
+			return nil
+		}
+		var latest domain.Instance
+		if err := tx.Where("id = ?", id).First(&latest).Error; err != nil {
+			return err
+		}
+		cb := build(&latest)
+		if cb == nil {
+			return nil
+		}
+		cb.InstanceID = id
+		return tx.Create(cb).Error
+	})
+	return rows, err
+}
+
+// UpdateProgressWithCallback 仅更新非终态实例的进度(及可选 progress_message / result),不改 status。
+// 终态守护:已终态则 rows=0 且不插回调。build 非 nil 且 rows>0 时同事务插入回调(event_status="progress")。
+func (s InstanceStore) UpdateProgressWithCallback(id int64, progress float64, progressMsg, result *string, build func(latest *domain.Instance) *domain.Callback) (int64, error) {
+	var rows int64
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		fields := map[string]any{
+			"progress": progress,
+		}
+		if progressMsg != nil {
+			fields["progress_message"] = *progressMsg
+		}
+		if result != nil {
+			fields["result"] = *result
 		}
 		res := tx.Model(&domain.Instance{}).
 			Where("id = ? AND status NOT IN ?", id, domain.TerminalStatuses()).
