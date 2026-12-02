@@ -88,6 +88,7 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
 
     const openEdit = (job: JobView) => {
         setEditingJob(job);
+        form.resetFields();
         const headerList = Object.entries(job.callback_headers || {}).map(([key, value]) => ({ key, value }));
         form.setFieldsValue({
             ...job,

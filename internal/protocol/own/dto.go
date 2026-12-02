@@ -54,40 +54,40 @@ type CreateJobReq struct {
 	RetryIntervalSec int    `json:"retry_interval_sec"`
 	RetryJitter        string `json:"retry_jitter,omitempty"`         // 抖动范围 "min:max"(如 "0.5:1");空=不抖动
 	RetryMaxBackoffSec int    `json:"retry_max_backoff_sec,omitempty"` // 退避上限(秒);0=默认 30min
-	DefaultPriority  int               `json:"default_priority"`
-	CallbackURL      string            `json:"callback_url,omitempty"`
-	CallbackHeaders  map[string]string `json:"callback_headers,omitempty"`
-	Enabled          *bool             `json:"enabled"`
+	DefaultPriority  int                  `json:"default_priority"`
+	CallbackURL      string               `json:"callback_url,omitempty"`
+	CallbackHeaders  domain.StrictHeaders `json:"callback_headers,omitempty"`
+	Enabled          *bool                `json:"enabled"`
 }
 
 type UpdateJobReq struct {
-	Name             *string            `json:"name"`
-	Description      *string            `json:"description"`
-	ExecuteType      *string            `json:"execute_type"`
-	JobParams        *string            `json:"job_params"`
-	Tag              *string            `json:"tag"`
-	TimeoutSec       *int               `json:"timeout_sec"`
-	ScheduleKind     *string            `json:"schedule_kind"`
-	ScheduleExpr     *string            `json:"schedule_expr"`
-	StartTime        *int64             `json:"start_time"` // 毫秒戳;nil=不改,<=0=清空,>0=设值
-	EndTime          *int64             `json:"end_time"`
-	MaxConcurrency   *int               `json:"max_concurrency"`
-	MaxWaitSeconds   *int               `json:"max_wait_seconds"`
-	RetryCount       *int               `json:"retry_count"`
-	RetryIntervalSec *int               `json:"retry_interval_sec"`
-	RetryJitter        *string          `json:"retry_jitter"`
-	RetryMaxBackoffSec *int             `json:"retry_max_backoff_sec"`
-	DefaultPriority  *int               `json:"default_priority"`
-	CallbackURL      *string            `json:"callback_url"`
-	CallbackHeaders  *map[string]string `json:"callback_headers"`
-	Enabled          *bool              `json:"enabled"`
+	Name             *string               `json:"name"`
+	Description      *string               `json:"description"`
+	ExecuteType      *string               `json:"execute_type"`
+	JobParams        *string               `json:"job_params"`
+	Tag              *string               `json:"tag"`
+	TimeoutSec       *int                  `json:"timeout_sec"`
+	ScheduleKind     *string               `json:"schedule_kind"`
+	ScheduleExpr     *string               `json:"schedule_expr"`
+	StartTime        *int64                `json:"start_time"` // 毫秒戳;nil=不改,<=0=清空,>0=设值
+	EndTime          *int64                `json:"end_time"`
+	MaxConcurrency   *int                  `json:"max_concurrency"`
+	MaxWaitSeconds   *int                  `json:"max_wait_seconds"`
+	RetryCount       *int                  `json:"retry_count"`
+	RetryIntervalSec *int                  `json:"retry_interval_sec"`
+	RetryJitter        *string             `json:"retry_jitter"`
+	RetryMaxBackoffSec *int                `json:"retry_max_backoff_sec"`
+	DefaultPriority  *int                  `json:"default_priority"`
+	CallbackURL      *string               `json:"callback_url"`
+	CallbackHeaders  *domain.StrictHeaders `json:"callback_headers"`
+	Enabled          *bool                 `json:"enabled"`
 }
 
 // TriggerJobReq 手动触发任务的可选 JSON 请求体(与 query 参数兼容,body 字段优先)。
 type TriggerJobReq struct {
-	Priority        *int              `json:"priority,omitempty"`
-	InstanceParams  *string           `json:"instance_params,omitempty"`
-	CallbackHeaders map[string]string `json:"callback_headers,omitempty"`
+	Priority        *int                 `json:"priority,omitempty"`
+	InstanceParams  *string              `json:"instance_params,omitempty"`
+	CallbackHeaders domain.StrictHeaders `json:"callback_headers,omitempty"`
 }
 
 type JobView struct {
@@ -305,7 +305,7 @@ func CreateJobReqToJob(appID int64, req CreateJobReq) (*domain.Job, error) {
 		Options: domain.JobOptions{
 			RetryJitter:        req.RetryJitter,
 			RetryMaxBackoffSec: req.RetryMaxBackoffSec,
-			CallbackHeaders:    req.CallbackHeaders,
+			CallbackHeaders:    map[string]string(req.CallbackHeaders),
 		}.JSON(),
 		DefaultPriority: req.DefaultPriority, CallbackURL: req.CallbackURL, Enabled: enabled,
 	}, nil
@@ -370,7 +370,7 @@ func UpdateJobReqToFields(req UpdateJobReq) map[string]any {
 		f["callback_url"] = *req.CallbackURL
 	}
 	if req.CallbackHeaders != nil {
-		f["callback_headers"] = *req.CallbackHeaders
+		f["callback_headers"] = map[string]string(*req.CallbackHeaders)
 	}
 	if req.Enabled != nil {
 		f["enabled"] = *req.Enabled

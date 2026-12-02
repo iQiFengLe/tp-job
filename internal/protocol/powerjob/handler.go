@@ -1,7 +1,6 @@
 package powerjob
 
 import (
-	"errors"
 	"net/http"
 	"time"
 
@@ -102,17 +101,15 @@ func (d Deps) reportInstanceStatus(c *gin.Context) {
 	}
 	status, _ := WireToDomain(req.InstanceStatus)
 	if err := d.Instances.ReportStatusWithProgress(int64(req.InstanceID), status, req.Result, req.Progress, req.ProgressMessage); err != nil {
-		if errors.Is(err, dservice.ErrInstanceValidate) {
-			c.JSON(http.StatusOK, AskFailed(err.Error()))
-			return
-		}
+		c.JSON(http.StatusOK, AskFailed(err.Error()))
+		return
 	}
 	c.JSON(http.StatusOK, AskSucceedNil())
 }
 
 // reportInstanceProgress POST /server/reportInstanceProgress → AskResponse。
 // worker 上报运行中实例进度(0~100,最多 3 位小数),可选携带 progressMessage/result/notifyCallback。
-// 受终态守护保护;缺 progress 或越界返 AskFailed,脏 instanceId<=0 静默忽略(对齐 reportInstanceStatus)。
+// 受终态守护保护;缺 progress/越界/DB 异常返 AskFailed,脏 instanceId<=0 静默忽略(对齐 reportInstanceStatus)。
 func (d Deps) reportInstanceProgress(c *gin.Context) {
 	var req ReportInstanceProgressReq
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -134,10 +131,8 @@ func (d Deps) reportInstanceProgress(c *gin.Context) {
 		NotifyCallback:  req.NotifyCallback,
 	})
 	if err != nil {
-		if errors.Is(err, dservice.ErrInstanceValidate) {
-			c.JSON(http.StatusOK, AskFailed(err.Error()))
-			return
-		}
+		c.JSON(http.StatusOK, AskFailed(err.Error()))
+		return
 	}
 	c.JSON(http.StatusOK, AskSucceedNil())
 }

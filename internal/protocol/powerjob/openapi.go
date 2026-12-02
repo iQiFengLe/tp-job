@@ -184,19 +184,19 @@ type SaveJobReq struct {
 	Concurrency        *int          `json:"concurrency,omitempty"`
 	InstanceTimeLimit  *int64        `json:"instanceTimeLimit,omitempty"`
 	InstanceRetryNum   *int          `json:"instanceRetryNum,omitempty"`
-	Enable             *bool              `json:"enable,omitempty"`
-	Tag                *string            `json:"tag,omitempty"`
-	CallbackURL        *string            `json:"callbackUrl,omitempty"`
-	CallbackHeaders    *map[string]string `json:"callbackHeaders,omitempty"`
+	Enable             *bool                 `json:"enable,omitempty"`
+	Tag                *string               `json:"tag,omitempty"`
+	CallbackURL        *string               `json:"callbackUrl,omitempty"`
+	CallbackHeaders    *domain.StrictHeaders `json:"callbackHeaders,omitempty"`
 }
 
 // RunJobReq 对齐 RunJobRequest(runJob2 body,扩展 callbackHeaders)。
 type RunJobReq struct {
-	JobID           *int64            `json:"jobId,omitempty"`
-	InstanceParams  string            `json:"instanceParams,omitempty"`
-	Delay           *int64            `json:"delay,omitempty"`
-	AppID           *int64            `json:"appId,omitempty"`
-	CallbackHeaders map[string]string `json:"callbackHeaders,omitempty"`
+	JobID           *int64               `json:"jobId,omitempty"`
+	InstanceParams  string               `json:"instanceParams,omitempty"`
+	Delay           *int64               `json:"delay,omitempty"`
+	AppID           *int64               `json:"appId,omitempty"`
+	CallbackHeaders domain.StrictHeaders `json:"callbackHeaders,omitempty"`
 }
 
 // JobInfoQuery 对齐 tech.powerjob.common.request.query.JobInfoQuery(实现其常用子集)。
@@ -511,7 +511,7 @@ func (d OpenApiDeps) saveJob(c *gin.Context) {
 			fields["callback_url"] = *r.CallbackURL
 		}
 		if r.CallbackHeaders != nil {
-			fields["callback_headers"] = *r.CallbackHeaders
+			fields["callback_headers"] = map[string]string(*r.CallbackHeaders)
 		}
 		if err := d.Jobs.Update(appID, *r.ID, fields); err != nil {
 			c.JSON(http.StatusOK, ResultFail(err.Error()))
@@ -534,7 +534,7 @@ func (d OpenApiDeps) saveJob(c *gin.Context) {
 	}
 	var opts domain.JobOptions
 	if r.CallbackHeaders != nil && len(*r.CallbackHeaders) > 0 {
-		opts.CallbackHeaders = *r.CallbackHeaders
+		opts.CallbackHeaders = map[string]string(*r.CallbackHeaders)
 	}
 	job := &domain.Job{
 		AppID: appID, Name: name, ExecuteType: "http",
@@ -685,12 +685,11 @@ func extractAndMergeCallbackHeaders(instanceParams string, topLevel map[string]s
 			if rawHdrs, ok := obj["callbackHeaders"]; ok {
 				rawTrim := strings.TrimSpace(string(rawHdrs))
 				if rawTrim != "null" {
-					if len(rawTrim) == 0 || rawTrim[0] != '{' {
-						return "", nil, errors.New("instanceParams.callbackHeaders 必须是 JSON 字符串键值对象")
+					parsed, pErr := domain.UnmarshalStrictHeaders(rawHdrs)
+					if pErr != nil {
+						return "", nil, fmt.Errorf("instanceParams.callbackHeaders 解析失败: %w", pErr)
 					}
-					if err := json.Unmarshal(rawHdrs, &fromParam); err != nil {
-						return "", nil, fmt.Errorf("instanceParams.callbackHeaders 解析失败: %w", err)
-					}
+					fromParam = parsed
 				}
 				delete(obj, "callbackHeaders")
 				b, mErr := json.Marshal(obj)
@@ -747,14 +746,12 @@ func (d OpenApiDeps) runJob(c *gin.Context) {
 	}
 	var topHeaders map[string]string
 	if rawHdrs := strings.TrimSpace(c.PostForm("callbackHeaders")); rawHdrs != "" {
-		if rawHdrs[0] != '{' {
-			c.JSON(http.StatusOK, ResultFail("callbackHeaders 必须是 JSON 对象"))
-			return
-		}
-		if err := json.Unmarshal([]byte(rawHdrs), &topHeaders); err != nil {
+		parsed, err := domain.UnmarshalStrictHeaders([]byte(rawHdrs))
+		if err != nil {
 			c.JSON(http.StatusOK, ResultFail("callbackHeaders 解析失败: "+err.Error()))
 			return
 		}
+		topHeaders = parsed
 	}
 	instanceParams := c.PostForm("instanceParams")
 	priority := priorityFromInstanceParams(instanceParams)
@@ -959,7 +956,12 @@ func (d OpenApiDeps) queryInstance(c *gin.Context) {
 		c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, TotalItems: 1, TotalPages: 1, Data: []InstanceInfoDTO{instanceToDTO(ins, jobParams)}}))
 		return
 	}
-	// 按 rootInstanceId 只查最新一条
+	// 按 rootInstanceId 查询: <=0 直接返回空集合(避免 f.RootID<=0 被 List 忽略而返回全表实例)
+	if q.RootInstanceIDEq != nil && *q.RootInstanceIDEq <= 0 {
+		c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
+		return
+	}
+	// 按 rootInstanceId 只查最新一条(同时应用 appId / jobIdEq / statusIn 过滤)
 	if q.RootInstanceIDEq != nil && q.LatestOnly {
 		ins, err := d.Instances.GetLatestByRoot(*q.RootInstanceIDEq)
 		if err != nil {
@@ -969,6 +971,23 @@ func (d OpenApiDeps) queryInstance(c *gin.Context) {
 		if appID := appIDFrom(c, nil); appID > 0 && ins.AppID != appID {
 			c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
 			return
+		}
+		if q.JobIDEq != nil && ins.JobID != *q.JobIDEq {
+			c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
+			return
+		}
+		if len(q.StatusIn) > 0 {
+			matched := false
+			for _, ws := range q.StatusIn {
+				if ds, ok := WireToDomain(ws); ok && ds == ins.Status {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
+				return
+			}
 		}
 		jobParams := ""
 		if job, err := d.Jobs.Get(ins.AppID, ins.JobID); err == nil {

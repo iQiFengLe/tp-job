@@ -92,11 +92,8 @@ func validateJob(j *domain.Job) error {
 		return errors.New("start_time 不能晚于 end_time")
 	}
 	// 回调 URL(可选):必须是合法 http(s) URL
-	if j.CallbackURL != "" {
-		u, err := url.Parse(j.CallbackURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return errors.New("callback_url 必须是合法 http(s) URL")
-		}
+	if err := validateCallbackURL(j.CallbackURL); err != nil {
+		return err
 	}
 	// 回调 Headers(可选,存在 Job.Options JSON 中):任务级禁止空值,归一化后写回 Options
 	opts := j.ParseOptions()
@@ -120,11 +117,31 @@ func validateJob(j *domain.Job) error {
 	return nil
 }
 
+func validateCallbackURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("callback_url 必须是合法 http(s) URL")
+	}
+	return nil
+}
+
 // Update 部分更新(指针字段)。调度相关字段(schedule_kind/schedule_expr/enabled)变化时
 // 重算 next_run_time——否则把 api 改 cron、启用 disabled job 等会因 next_run 未刷新而永不触发。
 func (s *JobService) Update(appID, id int64, fields map[string]any) error {
 	if len(fields) == 0 {
 		return nil
+	}
+	if v, ok := fields["callback_url"]; ok {
+		raw, ok := v.(string)
+		if !ok {
+			return fmt.Errorf("%w: callback_url 类型非法", ErrJobValidate)
+		}
+		if err := validateCallbackURL(raw); err != nil {
+			return fmt.Errorf("%w: %v", ErrJobValidate, err)
+		}
 	}
 	// 调度字段变化需重算 next_run;扩展选项变化需合并进 Options JSON——两者都要读现有 job,合并读一次。
 	if hasScheduleChange(fields) || hasOptionsChange(fields) {

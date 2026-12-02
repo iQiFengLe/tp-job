@@ -204,3 +204,27 @@ func TestMergeAndCodecCallbackHeaders(t *testing.T) {
 		t.Errorf("CallbackEventProgress 应为 progress, got %q", CallbackEventProgress)
 	}
 }
+
+func TestValidateCallbackHeadersRejectsControlChars(t *testing.T) {
+	// 允许水平制表符 \t (RFC 9110 §5.5)
+	if _, err := ValidateCallbackHeaders(map[string]string{"X-Tab": "a\tb"}, false); err != nil {
+		t.Errorf("合法 \\t 不应被拒: %v", err)
+	}
+	for _, ch := range []string{"\x00", "\x07", "\x0b", "\x1f", "\x7f"} {
+		if _, err := ValidateCallbackHeaders(map[string]string{"X-Ctrl": "a" + ch + "b"}, false); err == nil {
+			t.Errorf("控制字符 %q 应被拒绝", ch)
+		}
+	}
+}
+
+func TestUnmarshalStrictHeadersRejectsNullAndNonString(t *testing.T) {
+	for _, raw := range []string{`{"X-A":null}`, `{"X-A":123}`, `{"X-A":true}`, `{"X-A":{}}`, `"not-obj"`, `[1]`} {
+		if _, err := UnmarshalStrictHeaders([]byte(raw)); err == nil {
+			t.Errorf("UnmarshalStrictHeaders(%s) 应拒绝非字符串值/非对象", raw)
+		}
+	}
+	got, err := UnmarshalStrictHeaders([]byte(`{"X-A":"v","X-Del":""}`))
+	if err != nil || got["X-A"] != "v" || got["X-Del"] != "" || len(got) != 2 {
+		t.Fatalf("合法字符串键值应解析成功: got=%v err=%v", got, err)
+	}
+}

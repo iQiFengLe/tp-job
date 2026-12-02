@@ -572,3 +572,21 @@ func TestInstanceGetLatestByRootInApp(t *testing.T) {
 		t.Errorf("跨 app 应返 ErrInstanceNotFound, got %v", err)
 	}
 }
+
+func TestJobUpdateValidatesCallbackURLWithoutScheduleChange(t *testing.T) {
+	st, sch, _ := newSvc(t)
+	appSvc, jobSvc := NewAppService(st), NewJobService(st, sch)
+	app, _ := appSvc.Create("a", "p", 0)
+	j := &domain.Job{AppID: app.ID, Name: "j", ScheduleKind: "api", Enabled: true}
+	_ = jobSvc.Create(j)
+
+	if err := jobSvc.Update(app.ID, j.ID, map[string]any{"callback_url": "ftp://bad"}); !errors.Is(err, ErrJobValidate) {
+		t.Fatalf("单独更新非法 callback_url 应返 ErrJobValidate, got %v", err)
+	}
+	if err := jobSvc.Update(app.ID, j.ID, map[string]any{"callback_url": "https://ok.example.com/hook"}); err != nil {
+		t.Fatalf("合法 callback_url 应更新成功: %v", err)
+	}
+	if err := jobSvc.Update(app.ID, j.ID, map[string]any{"callback_url": ""}); err != nil {
+		t.Fatalf("清空 callback_url 应允许: %v", err)
+	}
+}

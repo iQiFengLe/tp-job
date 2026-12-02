@@ -356,3 +356,114 @@ func TestOpenApiQueryInstanceRootAndLatestOnly(t *testing.T) {
 		t.Fatalf("latestOnly=true 应只返最新子实例 r1: %+v", resp)
 	}
 }
+
+func TestOpenApiCallbackHeadersRejectsNullAndNonString(t *testing.T) {
+	d, st := newOpenApiDeps(t)
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
+	job := &domain.Job{AppID: 1, Name: "j", ScheduleKind: "api", ExecuteType: "http", Enabled: true}
+	_ = d.Jobs.Create(job)
+
+	g := gin.New()
+	RegisterOpenApi(g.Group("/openApi"), d)
+	postForm := func(path string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", path, strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		return w
+	}
+	postJSON := func(path string, raw string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", path, strings.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		return w
+	}
+
+	var res ResultDTO
+	var pRes PowerResultDTO
+	// 1. runJob form callbackHeaders 含 null / 数字
+	for _, bad := range []string{`{"X-A":null}`, `{"X-A":123}`} {
+		w := postForm("/openApi/runJob", url.Values{
+			"appId": {"1"}, "jobId": {strconv.FormatInt(job.ID, 10)}, "callbackHeaders": {bad},
+		})
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		if res.Success {
+			t.Errorf("runJob form callbackHeaders=%s 应 fail", bad)
+		}
+	}
+	// 2. runJob2 顶层 callbackHeaders 含 null / 数字
+	for _, bad := range []string{`{"appId":1,"jobId":1,"callbackHeaders":{"X-A":null}}`, `{"appId":1,"jobId":1,"callbackHeaders":{"X-A":123}}`} {
+		w := postJSON("/openApi/runJob2", bad)
+		_ = json.Unmarshal(w.Body.Bytes(), &pRes)
+		if pRes.Success {
+			t.Errorf("runJob2 %s 应 fail", bad)
+		}
+	}
+	// 3. instanceParams 内 callbackHeaders 含 null / 数字
+	for _, bad := range []string{`{"callbackHeaders":{"X-A":null}}`, `{"callbackHeaders":{"X-A":123}}`} {
+		b, _ := json.Marshal(map[string]any{"appId": 1, "jobId": job.ID, "instanceParams": bad})
+		w := postJSON("/openApi/runJob2", string(b))
+		_ = json.Unmarshal(w.Body.Bytes(), &pRes)
+		if pRes.Success {
+			t.Errorf("runJob2 instanceParams=%s 应 fail", bad)
+		}
+	}
+	// 4. saveJob callbackHeaders 含 null
+	w := postJSON("/openApi/saveJob", `{"appId":1,"jobName":"badnull","callbackHeaders":{"X-A":null}}`)
+	_ = json.Unmarshal(w.Body.Bytes(), &res)
+	if res.Success {
+		t.Error("saveJob callbackHeaders 含 null 应 fail")
+	}
+	var cnt int64
+	st.DB.Model(&domain.Instance{}).Count(&cnt)
+	if cnt != 0 {
+		t.Fatalf("非法 null/非字符串 callbackHeaders 不应创建实例, got %d", cnt)
+	}
+}
+
+func TestOpenApiQueryInstanceRootEdgeCases(t *testing.T) {
+	d, st := newOpenApiDeps(t)
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
+	root := &domain.Instance{JobID: 10, AppID: 1, Status: domain.StatusFailed, TriggerTime: time.Now()}
+	_ = st.Instance.Create(root)
+	r1 := &domain.Instance{JobID: 10, AppID: 1, Status: domain.StatusRunning, RetryIndex: 1, RootInstanceID: root.ID, TriggerTime: time.Now().Add(time.Second)}
+	_ = st.Instance.Create(r1)
+
+	g := gin.New()
+	RegisterOpenApi(g.Group("/openApi"), d)
+	postJSON := func(body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest("POST", "/openApi/queryInstance", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		return w
+	}
+
+	var resp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			TotalItems int64             `json:"totalItems"`
+			Data       []InstanceInfoDTO `json:"data"`
+		} `json:"data"`
+	}
+	// rootInstanceIdEq=0 & latestOnly=false 应返回空, 而非全表实例
+	w := postJSON(map[string]any{"rootInstanceIdEq": 0, "latestOnly": false})
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if !resp.Success || resp.Data.TotalItems != 0 || len(resp.Data.Data) != 0 {
+		t.Fatalf("rootInstanceIdEq=0 应返空集合, got %+v", resp)
+	}
+
+	// latestOnly=true 叠加不匹配的 statusIn / jobIdEq 应返回空
+	w = postJSON(map[string]any{"rootInstanceIdEq": root.ID, "latestOnly": true, "statusIn": []int{WireSucceed}})
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if !resp.Success || resp.Data.TotalItems != 0 || len(resp.Data.Data) != 0 {
+		t.Fatalf("latestOnly=true 且 statusIn 不匹配应返空, got %+v", resp)
+	}
+	w = postJSON(map[string]any{"rootInstanceIdEq": root.ID, "latestOnly": true, "jobIdEq": 999})
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if !resp.Success || resp.Data.TotalItems != 0 || len(resp.Data.Data) != 0 {
+		t.Fatalf("latestOnly=true 且 jobIdEq 不匹配应返空, got %+v", resp)
+	}
+}

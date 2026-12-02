@@ -666,3 +666,21 @@ func TestReportInstanceStatusWithProgress(t *testing.T) {
 		t.Fatalf("success 未传 progress 应自动补 100, got %v", got.Progress)
 	}
 }
+
+func TestReportProgressDBErrorReturnsAskFailed(t *testing.T) {
+	d, st, _ := newDeps(t)
+	ins := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusRunning, TriggerTime: time.Now()}
+	_ = st.Instance.Create(ins)
+	// 注入 UPDATE 触发器模拟瞬时 DB 故障
+	if err := st.DB.Exec(`CREATE TRIGGER fail_prog BEFORE UPDATE ON job_instance BEGIN SELECT RAISE(FAIL, 'db busy'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	w := do(t, "POST", "/server/reportInstanceProgress", map[string]any{
+		"instanceId": ins.ID, "progress": 50.0, "notifyCallback": true,
+	}, d)
+	var ask AskResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &ask)
+	if ask.Success {
+		t.Fatal("DB 故障时 reportInstanceProgress 应返回 AskFailed, 不应静默成功")
+	}
+}

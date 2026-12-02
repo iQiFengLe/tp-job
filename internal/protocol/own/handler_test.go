@@ -386,7 +386,7 @@ func TestJobCallbackHeadersCRUD(t *testing.T) {
 	}
 
 	// 更新清空 callback_headers
-	empty := map[string]string{}
+	empty := domain.StrictHeaders{}
 	wUpd := req(t, "PUT", "/api/apps/1/jobs/"+jobID, UpdateJobReq{CallbackHeaders: &empty}, d)
 	if wUpd.Code != http.StatusOK {
 		t.Fatalf("更新清空应 200, got %d body=%s", wUpd.Code, wUpd.Body.String())
@@ -475,5 +475,52 @@ func TestInstancesQueryProgressAndByRoot(t *testing.T) {
 	listData := bodyData(t, wList)["data"].(map[string]any)
 	if int64(listData["total"].(float64)) != 2 {
 		t.Fatalf("root_instance_id 过滤应返回整条链 2 条, got %+v", listData)
+	}
+}
+
+func TestTriggerJobChunkedJSONBodyAndNullHeader(t *testing.T) {
+	d, st := newDeps(t)
+	req(t, "POST", "/api/apps", CreateAppReq{AppName: "a", Password: "p"}, d)
+	wJob := req(t, "POST", "/api/apps/1/jobs", CreateJobReq{Name: "j", ScheduleKind: "api"}, d)
+	jobID := strconv.FormatInt(int64(bodyData(t, wJob)["data"].(map[string]any)["id"].(float64)), 10)
+
+	g := gin.New()
+	Register(g.Group("/api"), d)
+
+	// Transfer-Encoding: chunked (ContentLength == -1) 必须正确解析 JSON body
+	raw := `{"priority":4,"instance_params":"chunked-p","callback_headers":{"X-Chunk":"ok"}}`
+	httpReq := httptest.NewRequest("POST", "/api/apps/1/jobs/"+jobID+"/trigger", bytes.NewReader([]byte(raw)))
+	httpReq.ContentLength = -1
+	httpReq.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httpReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("chunked JSON 触发应 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	insID := int64(bodyData(t, w)["data"].(map[string]any)["instance_id"].(float64))
+	ins, _ := st.Instance.Get(insID)
+	if ins.Priority != 4 || ins.JobInstanceParams != "chunked-p" || ins.ParseCallbackHeaders()["X-Chunk"] != "ok" {
+		t.Fatalf("chunked JSON body 被静默丢弃: ins=%+v hdrs=%v", ins, ins.ParseCallbackHeaders())
+	}
+
+	// callback_headers 含 null 应返 400
+	httpReq2 := httptest.NewRequest("POST", "/api/apps/1/jobs/"+jobID+"/trigger", bytes.NewReader([]byte(`{"callback_headers":{"X-A":null}}`)))
+	httpReq2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	g.ServeHTTP(w2, httpReq2)
+	if w2.Code != http.StatusBadRequest {
+		t.Fatalf("trigger callback_headers 含 null 应 400, got %d body=%s", w2.Code, w2.Body.String())
+	}
+}
+
+func TestGetInstanceInvalidByParamReturns400(t *testing.T) {
+	d, st := newDeps(t)
+	req(t, "POST", "/api/apps", CreateAppReq{AppName: "a", Password: "p"}, d)
+	ins := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusRunning, TriggerTime: time.Now()}
+	_ = st.Instance.Create(ins)
+
+	w := req(t, "GET", "/api/apps/1/instances/"+strconv.FormatInt(ins.ID, 10)+"?by=roots", nil, d)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("非法 by 参数应返 400, got %d body=%s", w.Code, w.Body.String())
 	}
 }

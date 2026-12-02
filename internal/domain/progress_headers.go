@@ -49,8 +49,8 @@ func ValidateCallbackHeaders(h map[string]string, allowEmptyValue bool) (map[str
 		if isReservedCallbackHeader(key) {
 			return nil, fmt.Errorf("不允许设置保留 callback header %q", key)
 		}
-		if strings.ContainsAny(val, "\r\n") {
-			return nil, fmt.Errorf("callback header %q 的值不能包含换行符", key)
+		if hasInvalidHeaderValueChar(val) {
+			return nil, fmt.Errorf("callback header %q 的值包含非法控制字符", key)
 		}
 		if !allowEmptyValue && val == "" {
 			return nil, fmt.Errorf("callback header %q 的值不能为空", key)
@@ -125,6 +125,61 @@ func DecodeCallbackHeaders(raw string) map[string]string {
 		return nil
 	}
 	return m
+}
+
+// StrictHeaders 严格字符串键值 map:反序列化 JSON 时拒绝对象内 null/数字/布尔/数组/嵌套对象值,
+// 防止 Go encoding/json 把 {"X-Api-Key":null} 静默解成 "" 进而触发实例级“删除默认头”语义。
+type StrictHeaders map[string]string
+
+func (h *StrictHeaders) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "null" {
+		*h = nil
+		return nil
+	}
+	m, err := UnmarshalStrictHeaders(data)
+	if err != nil {
+		return err
+	}
+	*h = StrictHeaders(m)
+	return nil
+}
+
+// UnmarshalStrictHeaders 严格解析 JSON 对象为 map[string]string:要求顶层必须是 JSON 对象,
+// 且每个值必须是 JSON 字符串(显式拒绝 null / 数字 / 布尔 / 对象 / 数组)。
+func UnmarshalStrictHeaders(data []byte) (map[string]string, error) {
+	trimmed := strings.TrimSpace(string(data))
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("callback_headers 必须是 JSON 对象")
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		vt := strings.TrimSpace(string(v))
+		if len(vt) == 0 || vt[0] != '"' {
+			return nil, fmt.Errorf("callback header %q 的值必须是字符串", k)
+		}
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil {
+			return nil, fmt.Errorf("callback header %q 的值解析失败: %w", k, err)
+		}
+		out[k] = s
+	}
+	return out, nil
+}
+
+// hasInvalidHeaderValueChar 按 RFC 9110 §5.5 拒绝除水平制表符(\t)外的 ASCII 控制字符(含 \r/\n/0x00~0x1f/0x7f)。
+func hasInvalidHeaderValueChar(val string) bool {
+	for i := 0; i < len(val); i++ {
+		b := val[i]
+		if (b < 0x20 && b != '\t') || b == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // isValidHeaderName 按 RFC 7230 token 规则校验 HTTP Header 名称。
