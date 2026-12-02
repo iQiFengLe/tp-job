@@ -2,9 +2,12 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -191,5 +194,93 @@ func TestUpdateResultWithCallbackBuildGetsLatest(t *testing.T) {
 	if captured.Status != domain.StatusRunning || captured.Result != "ok" {
 		t.Errorf("build 收到的 latest 应为 tx 写入后的值(status=running/result=ok), got status=%s result=%s (TOCTOU:用了读快照)",
 			captured.Status, captured.Result)
+	}
+}
+
+func TestBuildCallbackProgressAndHeadersSnapshot(t *testing.T) {
+	job := &domain.Job{
+		ID: 7, AppID: 2, Name: "file-job", Tag: "file", CallbackURL: "http://biz/hook",
+		Options: domain.JobOptions{
+			CallbackHeaders: map[string]string{"x-api-key": "def", "X-Keep": "1"},
+		}.JSON(),
+	}
+	ins := &domain.Instance{
+		ID: 5, JobID: 7, AppID: 2, Status: domain.StatusRunning,
+		Progress: 45.125, ProgressMessage: "chunk 9/20",
+		CallbackHeaders: `{"X-API-KEY":"dyn","x-keep":""}`,
+	}
+	cb := BuildCallback(ins, job, domain.CallbackEventProgress, job.CallbackURL)
+	if cb == nil {
+		t.Fatal("cb 不应为 nil")
+	}
+	if cb.EventStatus != domain.CallbackEventProgress {
+		t.Fatalf("event_status 应为 progress, got %s", cb.EventStatus)
+	}
+	var p callbackPayload
+	if err := json.Unmarshal([]byte(cb.Payload), &p); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if p.EventStatus != domain.CallbackEventProgress || p.Instance.Status != domain.StatusRunning {
+		t.Fatalf("progress 回调应保留实例真实状态 running: event=%s status=%s", p.EventStatus, p.Instance.Status)
+	}
+	if p.Instance.Progress != 45.125 || p.Instance.ProgressMessage != "chunk 9/20" {
+		t.Fatalf("进度快照不符: %+v", p.Instance)
+	}
+	if strings.Contains(cb.Payload, "dyn") || strings.Contains(cb.Payload, "callback_headers") {
+		t.Errorf("callback payload 不应泄露实例回调头: %s", cb.Payload)
+	}
+	wantHdrs := map[string]string{"X-Api-Key": "dyn"}
+	if gotHdrs := domain.DecodeCallbackHeaders(cb.Headers); !reflect.DeepEqual(gotHdrs, wantHdrs) {
+		t.Fatalf("合并后回调头不符: got=%v want=%v", gotHdrs, wantHdrs)
+	}
+
+	// progress==0 时 JSON 仍须显式输出 "progress":0
+	insZero := &domain.Instance{ID: 6, JobID: 7, AppID: 2, Status: domain.StatusQueued}
+	cbZero := BuildCallback(insZero, job, domain.StatusQueued, job.CallbackURL)
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(cbZero.Payload), &raw); err != nil {
+		t.Fatal(err)
+	}
+	insMap, _ := raw["instance"].(map[string]any)
+	val, exists := insMap["progress"]
+	if !exists || val != float64(0) {
+		t.Fatalf("progress=0 时 JSON 应显式输出 progress:0, got exists=%v val=%v raw=%s", exists, val, cbZero.Payload)
+	}
+}
+
+func TestCallbackSendCustomHeadersAndSystemProtection(t *testing.T) {
+	var gotHeaders http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeaders = r.Header.Clone()
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 2 * time.Second, Transport: NewDialTransport(time.Second)}
+	p := NewCallbackPump(newTestStore(t), client, time.Second, config.CallbackCfg{TimeoutSec: 2}, testLog())
+
+	cb := &domain.Callback{
+		ID:      99,
+		URL:     srv.URL,
+		Payload: `{"ok":true}`,
+		Headers: `{"X-Api-Key":"secret","Content-Type":"text/plain","X-TaskSchedule-Event-ID":"spoof"}`,
+	}
+	if err := p.send(context.Background(), cb); err != nil {
+		t.Fatalf("send 失败: %v", err)
+	}
+	if gotHeaders.Get("X-Api-Key") != "secret" {
+		t.Errorf("缺少自定义头 X-Api-Key: %v", gotHeaders)
+	}
+	if gotHeaders.Get("Content-Type") != "application/json" {
+		t.Errorf("Content-Type 不应被覆盖: got %q", gotHeaders.Get("Content-Type"))
+	}
+	if gotHeaders.Get("X-TaskSchedule-Event-ID") != "cb-99" {
+		t.Errorf("X-TaskSchedule-Event-ID 不应被覆盖: got %q", gotHeaders.Get("X-TaskSchedule-Event-ID"))
+	}
+
+	// 损坏的 Headers JSON 不应阻断投递
+	cbBad := &domain.Callback{ID: 100, URL: srv.URL, Payload: `{}`, Headers: `{bad`}
+	if err := p.send(context.Background(), cbBad); err != nil {
+		t.Fatalf("损坏 headers JSON 不应阻断投递: %v", err)
 	}
 }

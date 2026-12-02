@@ -423,6 +423,12 @@ func (s *Scheduler) SubmitManual(job *domain.Job, priority int, instanceParams, 
 // 延迟入队用进程内 timer:进程运行期完全正确;重启时未触发的延迟丢失,但实例已落库 queued,
 // 由 RecoverQueued 兜底(重启后立即入队派发——延迟语义丢失但实例不丢,at-least-once)。
 func (s *Scheduler) SubmitManualDelayed(job *domain.Job, priority int, instanceParams string, delay time.Duration, source string) (int64, error) {
+	return s.SubmitManualWithOptions(job, priority, instanceParams, delay, "", source)
+}
+
+// SubmitManualWithOptions 同 SubmitManualDelayed,额外支持实例级 callbackHeaders(JSON map[string]string)。
+// callbackHeaders 独立存储在 job_instance.callback_headers,不写入派发体也不记入 CREATE 日志(防令牌泄露)。
+func (s *Scheduler) SubmitManualWithOptions(job *domain.Job, priority int, instanceParams string, delay time.Duration, callbackHeaders string, source string) (int64, error) {
 	now := time.Now()
 	ins := &domain.Instance{
 		JobID:             job.ID,
@@ -433,6 +439,7 @@ func (s *Scheduler) SubmitManualDelayed(job *domain.Job, priority int, instanceP
 		TriggerTime:       now,
 		Tag:               job.Tag,
 		JobInstanceParams: instanceParams,
+		CallbackHeaders:   callbackHeaders,
 	}
 	if err := s.store.Instance.CreateWithCallback(ins, s.cbBuild(job, domain.StatusQueued)); err != nil {
 		return 0, fmt.Errorf("创建 queued 实例失败: %w", err)
@@ -1058,6 +1065,7 @@ func (s *Scheduler) retryInstance(ctx context.Context, job *domain.Job, orig *do
 		TriggerTime:       time.Now(),
 		Tag:               orig.Tag,
 		JobInstanceParams: orig.JobInstanceParams,
+		CallbackHeaders:   orig.CallbackHeaders,
 	}
 	if err := s.store.Instance.CreateWithCallback(retryIns, s.cbBuild(job, domain.StatusQueued)); err != nil {
 		s.log.Error("创建重试实例失败", "orig", orig.ID, "err", err)

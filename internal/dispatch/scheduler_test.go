@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1052,4 +1053,73 @@ func TestSchedulerAdaptiveWake(t *testing.T) {
 		list, err := st.Instance.ListQueued(10)
 		return err == nil && len(list) >= 1
 	}, "唤醒后应立即调度到期 job 并创建实例")
+}
+
+func TestSubmitManualWithOptionsAndRetryInheritsCallbackHeaders(t *testing.T) {
+	st := newTestStore(t)
+	var mu sync.Mutex
+	var dispatchedBody string
+	mw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		dispatchedBody = string(b)
+		mu.Unlock()
+		w.WriteHeader(200)
+	}))
+	defer mw.Close()
+
+	reg := workerreg.New(time.Minute, nil)
+	reg.Heartbeat(workerreg.WorkerInfo{
+		AppID: 1, WorkerAddress: mw.Listener.Addr().String(),
+		Metrics: domain.SystemMetrics{Score: 10}, Protocol: workerreg.ProtocolPowerJob, AcceptNotTagJob: true,
+	})
+	il := instancelog.New(t.TempDir(), 0)
+	sch := NewScheduler(st, New(reg, time.Second), il, 50*time.Millisecond, discardLog(), NoopCallbackBuilder{})
+	sch.reg = reg
+
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
+	_ = st.Job.Create(&domain.Job{ID: 1, AppID: 1, Name: "j", ExecuteType: "http", MaxConcurrency: 2, RetryCount: 2})
+	job, _ := st.Job.Get(1, 1)
+
+	id, err := sch.SubmitManualWithOptions(job, 1, `{"fileId":9}`, 0, `{"X-Token":"secret-tok"}`, "test")
+	if err != nil || id <= 0 {
+		t.Fatalf("SubmitManualWithOptions 失败: id=%d err=%v", id, err)
+	}
+	orig, err := st.Instance.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orig.CallbackHeaders != `{"X-Token":"secret-tok"}` {
+		t.Fatalf("orig.CallbackHeaders 未落库: %q", orig.CallbackHeaders)
+	}
+	// 模拟原实例跑到 55% 后失败
+	orig.Status = domain.StatusFailed
+	orig.Progress = 55.5
+	orig.ProgressMessage = "half"
+	if err := st.DB.Save(orig).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	sch.retryInstance(context.Background(), job, orig)
+	sch.Wait()
+
+	latest, err := st.Instance.GetLatestByRoot(orig.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest.ID == orig.ID || latest.RetryIndex != 1 {
+		t.Fatalf("应创建重试子实例, got id=%d retryIndex=%d", latest.ID, latest.RetryIndex)
+	}
+	if latest.CallbackHeaders != `{"X-Token":"secret-tok"}` {
+		t.Fatalf("重试实例应继承 CallbackHeaders, got %q", latest.CallbackHeaders)
+	}
+	if latest.Progress != 0 || latest.ProgressMessage != "" {
+		t.Fatalf("重试实例应重置进度, got progress=%v msg=%q", latest.Progress, latest.ProgressMessage)
+	}
+	mu.Lock()
+	body := dispatchedBody
+	mu.Unlock()
+	if strings.Contains(body, "secret-tok") || strings.Contains(body, "callbackHeaders") {
+		t.Fatalf("派发给 worker 的请求体不应泄露回调头: %s", body)
+	}
 }

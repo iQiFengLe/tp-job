@@ -62,19 +62,21 @@ type callbackPayload struct {
 }
 
 type instanceSnapshot struct {
-	ID             int64      `json:"id"`
-	JobID          int64      `json:"job_id"`
-	AppID          int64      `json:"app_id"`
-	RootInstanceID int64      `json:"root_instance_id,omitempty"`
-	TriggerType    string     `json:"trigger_type,omitempty"`
-	RetryIndex     int        `json:"retry_index,omitempty"`
-	Status         string     `json:"status"`
-	WorkerAddress  string     `json:"worker_address,omitempty"`
-	Result         string     `json:"result,omitempty"`
-	TriggerTime    time.Time  `json:"trigger_time"`
-	StartTime      *time.Time `json:"start_time,omitempty"`
-	EndTime        *time.Time `json:"end_time,omitempty"`
-	DurationMS     int64      `json:"duration_ms,omitempty"`
+	ID              int64      `json:"id"`
+	JobID           int64      `json:"job_id"`
+	AppID           int64      `json:"app_id"`
+	RootInstanceID  int64      `json:"root_instance_id,omitempty"`
+	TriggerType     string     `json:"trigger_type,omitempty"`
+	RetryIndex      int        `json:"retry_index,omitempty"`
+	Status          string     `json:"status"`
+	Progress        float64    `json:"progress"`
+	ProgressMessage string     `json:"progress_message,omitempty"`
+	WorkerAddress   string     `json:"worker_address,omitempty"`
+	Result          string     `json:"result,omitempty"`
+	TriggerTime     time.Time  `json:"trigger_time"`
+	StartTime       *time.Time `json:"start_time,omitempty"`
+	EndTime         *time.Time `json:"end_time,omitempty"`
+	DurationMS      int64      `json:"duration_ms,omitempty"`
 }
 
 type jobSnapshot struct {
@@ -83,12 +85,16 @@ type jobSnapshot struct {
 	Tag  string `json:"tag,omitempty"`
 }
 
-// BuildCallback 构造一条回调记录(payload 在事件瞬间快照)。callbackURL 为空/nil 入参返回 nil。
-// payload.Instance.Status 用 eventStatus(事件触发的新状态);其余字段取 ins 快照——调用方在
-// 状态变更点 build 前应先更新 ins 内存的关键字段(worker_address/result 等),以保证快照准确。
+// BuildCallback 构造一条回调记录(payload 与 headers 均在事件瞬间快照)。callbackURL 为空/nil 入参返回 nil。
+// 状态变更事件下 payload.Instance.Status 用 eventStatus;进度事件(eventStatus="progress")保留 ins.Status 真实状态。
+// Headers 由 job 默认回调头与实例级覆盖头合并后快照存入 Callback.Headers。
 func BuildCallback(ins *domain.Instance, job *domain.Job, eventStatus, callbackURL string) *domain.Callback {
 	if callbackURL == "" || ins == nil || job == nil {
 		return nil
+	}
+	snapStatus := eventStatus
+	if eventStatus == domain.CallbackEventProgress {
+		snapStatus = ins.Status
 	}
 	payload := callbackPayload{
 		EventStatus: eventStatus,
@@ -96,7 +102,8 @@ func BuildCallback(ins *domain.Instance, job *domain.Job, eventStatus, callbackU
 		Instance: instanceSnapshot{
 			ID: ins.ID, JobID: ins.JobID, AppID: ins.AppID,
 			RootInstanceID: domain.RootOf(ins), TriggerType: ins.TriggerType, RetryIndex: ins.RetryIndex,
-			Status: eventStatus, WorkerAddress: ins.WorkerAddress, Result: ins.Result,
+			Status: snapStatus, Progress: ins.Progress, ProgressMessage: ins.ProgressMessage,
+			WorkerAddress: ins.WorkerAddress, Result: ins.Result,
 			TriggerTime: ins.TriggerTime, StartTime: ins.StartTime, EndTime: ins.EndTime,
 			DurationMS: ins.DurationMS,
 		},
@@ -106,6 +113,7 @@ func BuildCallback(ins *domain.Instance, job *domain.Job, eventStatus, callbackU
 	if err != nil {
 		return nil
 	}
+	mergedHeaders := domain.MergeCallbackHeaders(job.ParseOptions().CallbackHeaders, ins.ParseCallbackHeaders())
 	now := time.Now()
 	return &domain.Callback{
 		JobID:          job.ID,
@@ -116,6 +124,7 @@ func BuildCallback(ins *domain.Instance, job *domain.Job, eventStatus, callbackU
 		EventStatus:    eventStatus,
 		URL:            callbackURL,
 		Payload:        string(b),
+		Headers:        domain.EncodeCallbackHeaders(mergedHeaders),
 		State:          domain.CallbackPending,
 		NextRetryAt:    &now,
 	}
@@ -317,6 +326,17 @@ func (p *CallbackPump) send(ctx context.Context, cb *domain.Callback) error {
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(cb.Headers) != "" {
+		var hdrs map[string]string
+		if err := json.Unmarshal([]byte(cb.Headers), &hdrs); err != nil {
+			p.log.Warn("callback 自定义 headers JSON 解析失败,跳过自定义头", "id", cb.ID, "err", err)
+		} else {
+			for k, v := range hdrs {
+				req.Header.Set(k, v)
+			}
+		}
+	}
+	// 系统头始终在自定义头之后设置,确保 Content-Type 与事件 ID 永不被覆盖。
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-TaskSchedule-Event-ID", fmt.Sprintf("cb-%d", cb.ID))
 	resp, err := p.client.Do(req)
