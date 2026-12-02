@@ -137,10 +137,10 @@ export const api = {
   instances: {
     list: (
       appId: number,
-      params: { job_id?: number; status?: string; page?: number; size?: number },
+      params: { job_id?: number; status?: string; root_instance_id?: number; page?: number; size?: number },
     ) => request<PageResult<InstanceView>>(`/api/apps/${appId}/instances${qs(params)}`),
-    get: (appId: number, iid: number) =>
-      request<InstanceView>(`/api/apps/${appId}/instances/${iid}`),
+    get: (appId: number, iid: number, by?: 'root') =>
+      request<InstanceView>(`/api/apps/${appId}/instances/${iid}${qs({ by })}`),
     stats: (appId: number, hours = 24) =>
       request<InstanceStats>(`/api/apps/${appId}/instances/stats${qs({ hours })}`),
     logs: (appId: number, iid: number, params: { offset?: number; limit?: number }) =>

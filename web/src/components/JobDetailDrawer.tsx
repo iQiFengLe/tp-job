@@ -23,6 +23,19 @@ export default function JobDetailDrawer(props: { job?: JobView; onClose: () => v
           <Descriptions.Item label="调度表达式">{formatScheduleExpr(job)}</Descriptions.Item>
           <Descriptions.Item label="标签">{job.tag || '-'}</Descriptions.Item>
           <Descriptions.Item label="回调 URL">{job.callback_url || '-'}</Descriptions.Item>
+          <Descriptions.Item label="回调 Headers">
+            {job.callback_headers && Object.keys(job.callback_headers).length > 0 ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {Object.entries(job.callback_headers).map(([k, v]) => (
+                  <Text key={k} code style={{ whiteSpace: 'pre-wrap' }}>
+                    {k}: {v}
+                  </Text>
+                ))}
+              </div>
+            ) : (
+              '-'
+            )}
+          </Descriptions.Item>
           <Descriptions.Item label="任务参数">
             <Text code style={{ whiteSpace: 'pre-wrap' }}>{job.job_params || '-'}</Text>
           </Descriptions.Item>

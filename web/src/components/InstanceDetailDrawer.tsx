@@ -1,5 +1,5 @@
 import { FileTextOutlined } from '@ant-design/icons';
-import { Button, Descriptions, Drawer, Tag, Typography } from 'antd';
+import { Button, Descriptions, Drawer, Progress, Tag, Typography } from 'antd';
 import { formatDuration, formatTime, statusColor, statusLabel, triggerTypeLabel } from '../lib';
 import { scheduleKindOptions } from '../schedule';
 import type { InstanceView } from '../types';
@@ -36,6 +36,16 @@ export default function InstanceDetailDrawer(props: {
             <Tag color={statusColor[ins.status] || 'default'} style={{ fontWeight: 500 }}>
               {statusLabel[ins.status] || ins.status}
             </Tag>
+          </Descriptions.Item>
+          <Descriptions.Item label="进度">
+            <Progress
+              percent={ins.progress ?? 0}
+              size="small"
+              status={ins.status === 'failed' || ins.status === 'timeout' ? 'exception' : undefined}
+            />
+          </Descriptions.Item>
+          <Descriptions.Item label="进度说明">
+            {ins.progress_message ? <Text style={{ whiteSpace: 'pre-wrap' }}>{ins.progress_message}</Text> : '-'}
           </Descriptions.Item>
           <Descriptions.Item label="Job ID">{ins.job_id}</Descriptions.Item>
           <Descriptions.Item label="触发">

@@ -80,6 +80,7 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
             max_concurrency: 1,
             max_wait_seconds: 0,
             default_priority: 0,
+            callback_header_list: [],
             enabled: true,
         });
         setModalOpen(true);
@@ -87,8 +88,10 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
 
     const openEdit = (job: JobView) => {
         setEditingJob(job);
+        const headerList = Object.entries(job.callback_headers || {}).map(([key, value]) => ({ key, value }));
         form.setFieldsValue({
             ...job,
+            callback_header_list: headerList,
             run_at: job.schedule_kind === 'run_at' && job.schedule_expr ? dayjs(job.schedule_expr) : undefined,
             start_time: job.start_time ? dayjs(job.start_time) : undefined,
             end_time: job.end_time ? dayjs(job.end_time) : undefined,
@@ -104,8 +107,15 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
         // 生效窗口仅对自动调度类型(cron/fix_rate/fix_delay/delay)有意义;其余类型强制 0(清空),
         // 避免从 cron 切到 api/run_at 时残留的窗口值被误存。
         const isAuto = isAutoKind(raw.schedule_kind);
-        const values = compactObject({
+        const rawHeaders = (raw.callback_header_list as Array<{ key?: string; value?: string }> | undefined) || [];
+        const callbackHeaders: Record<string, string> = {};
+        for (const item of rawHeaders) {
+            const k = (item?.key || '').trim();
+            if (k) callbackHeaders[k] = item?.value ?? '';
+        }
+        const values: Record<string, unknown> = compactObject({
             name: raw.name,
+            description: raw.description,
             schedule_kind: raw.schedule_kind,
             schedule_expr: expr,
             job_params: raw.job_params,
@@ -115,17 +125,29 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
             max_wait_seconds: raw.max_wait_seconds,
             retry_count: raw.retry_count,
             retry_interval_sec: raw.retry_interval_sec,
+            retry_jitter: raw.retry_jitter,
+            retry_max_backoff_sec: raw.retry_max_backoff_sec,
             default_priority: raw.default_priority,
             start_time: isAuto && raw.start_time ? (raw.start_time as dayjs.Dayjs).valueOf() : 0,
             end_time: isAuto && raw.end_time ? (raw.end_time as dayjs.Dayjs).valueOf() : 0,
+            callback_url: raw.callback_url,
             enabled: raw.enabled,
         });
+        if (editingJob) {
+            // 编辑态允许清空 callback_url / description / retry_jitter / callback_headers
+            values.description = raw.description ?? '';
+            values.callback_url = raw.callback_url ?? '';
+            values.retry_jitter = raw.retry_jitter ?? '';
+            values.callback_headers = callbackHeaders;
+        } else if (Object.keys(callbackHeaders).length > 0) {
+            values.callback_headers = callbackHeaders;
+        }
         try {
             if (editingJob) {
                 await api.jobs.update(props.appId, editingJob.id, values as JobUpdateValues);
                 message.success('任务已更新');
             } else {
-                await api.jobs.create(props.appId, values as JobCreateValues);
+                await api.jobs.create(props.appId, values as unknown as JobCreateValues);
                 message.success('任务已创建');
             }
             setModalOpen(false);

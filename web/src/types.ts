@@ -101,6 +101,7 @@ export interface JobView {
   retry_max_backoff_sec?: number;
   default_priority?: number;
   callback_url?: string;
+  callback_headers?: Record<string, string>;
   enabled: boolean;
   from_id?: string;
   from_type?: string;
@@ -138,6 +139,7 @@ export interface ImportPowerJobResp {
 
 export interface JobCreateValues {
   name: string;
+  description?: string;
   schedule_kind: ScheduleKind;
   schedule_expr?: string;
   job_params?: string;
@@ -153,6 +155,7 @@ export interface JobCreateValues {
   start_time?: number;
   end_time?: number;
   callback_url?: string;
+  callback_headers?: Record<string, string>;
   enabled?: boolean;
 }
 
@@ -177,6 +180,8 @@ export interface InstanceView {
   job_id: number;
   app_id: number;
   status: InstanceStatus | string;
+  progress?: number;
+  progress_message?: string;
   trigger_type?: string;
   schedule_kind?: string;
   priority?: number;

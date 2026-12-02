@@ -1,4 +1,5 @@
-import { DatePicker, Form, Input, InputNumber, Modal, Select, Switch } from 'antd';
+import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
+import { Button, DatePicker, Form, Input, InputNumber, Modal, Select, Space, Switch } from 'antd';
 import { scheduleKindOptions } from '../schedule';
 import type { JobView, ScheduleKind } from '../types';
 
@@ -71,6 +72,38 @@ export default function JobModal(props: {
         </Form.Item>
         <Form.Item name="callback_url" label="回调 URL(可选)">
           <Input placeholder="https://example.com/hook(状态变化时 POST 通知,至少一次)" />
+        </Form.Item>
+        <Form.Item label="回调 Headers(可选)" tooltip="任务级默认回调 HTTP Headers,推送回调时自动附带(单次触发可覆盖)">
+          <Form.List name="callback_header_list">
+            {(fields, { add, remove }) => (
+              <>
+                {fields.map(({ key, name, ...restField }) => (
+                  <Space key={key} style={{ display: 'flex', marginBottom: 8 }} align="baseline">
+                    <Form.Item
+                      {...restField}
+                      name={[name, 'key']}
+                      rules={[{ required: true, message: '请输入 Header 名称' }]}
+                      style={{ marginBottom: 0, width: 260 }}
+                    >
+                      <Input placeholder="Header 名称(如 Authorization / X-Api-Key)" />
+                    </Form.Item>
+                    <Form.Item
+                      {...restField}
+                      name={[name, 'value']}
+                      rules={[{ required: true, message: '请输入 Header 值' }]}
+                      style={{ marginBottom: 0, width: 480 }}
+                    >
+                      <Input placeholder="Header 值" />
+                    </Form.Item>
+                    <MinusCircleOutlined onClick={() => remove(name)} />
+                  </Space>
+                ))}
+                <Button type="dashed" onClick={() => add()} block icon={<PlusOutlined />}>
+                  添加回调 Header
+                </Button>
+              </>
+            )}
+          </Form.List>
         </Form.Item>
         <div className="form-grid">
           <Form.Item name="tag" label="标签(worker 匹配)">

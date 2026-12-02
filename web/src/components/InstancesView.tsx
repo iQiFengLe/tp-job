@@ -1,5 +1,5 @@
 import { CheckCircleOutlined, FileTextOutlined, FlagOutlined, InfoCircleOutlined, RedoOutlined, ReloadOutlined, StopOutlined, SyncOutlined, UnorderedListOutlined, WarningOutlined } from '@ant-design/icons';
-import { App as AntApp, Button, InputNumber, Modal, Popconfirm, Select, Space, Table, Tooltip, Typography } from 'antd';
+import { App as AntApp, Button, InputNumber, Modal, Popconfirm, Progress, Select, Space, Table, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useState } from 'react';
 import { api } from '../api';
@@ -47,7 +47,7 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
   const [page, setPage] = useState(1);
   const [size, setSize] = useState(PAGE_SIZE);
   const [loading, setLoading] = useState(false);
-  const [filters, setFilters] = useState<{ job_id?: number; status?: string }>({});
+  const [filters, setFilters] = useState<{ job_id?: number; status?: string; root_instance_id?: number }>({});
   // 状态分布/成功率走后端 GROUP BY 统计接口(近 24h 窗口全量,替代旧版"拉最近 100 条前端聚合"——超批大小即不准)
   const [stats, setStats] = useState<InstanceStats | null>(null);
   const [logLines, setLogLines] = useState<string[]>([]);
@@ -88,7 +88,7 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
     setPage(1);
     if (props.appId) void load(1, size);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.appId, filters.job_id, filters.status]);
+  }, [props.appId, filters.job_id, filters.status, filters.root_instance_id]);
 
   useEffect(() => {
     if (props.appId) void loadStats();
@@ -173,6 +173,16 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
     { title: '优先级', dataIndex: 'priority', width: 80, render: (v?: number) => (v ? <span style={{ fontWeight: 600 }}>{v}</span> : '-') },
     { title: '重试', dataIndex: 'retry_index', width: 80, render: (v) => v || 0 },
     { title: '状态', dataIndex: 'status', width: 130, render: (v: string) => <StatusBadge status={v} /> },
+    {
+      title: '进度',
+      dataIndex: 'progress',
+      width: 150,
+      render: (v: number | undefined, record) => {
+        const pct = v ?? 0;
+        const bar = <Progress percent={pct} size="small" status={record.status === 'failed' || record.status === 'timeout' ? 'exception' : undefined} />;
+        return record.progress_message ? <Tooltip title={record.progress_message}>{bar}</Tooltip> : bar;
+      },
+    },
     { title: 'Worker', dataIndex: 'worker_address', width: 180, render: (v) => v || '-' },
     { title: '耗时', dataIndex: 'duration_ms', width: 100, render: formatDuration },
     { title: '触发时间', dataIndex: 'trigger_time', render: formatTime, width: 180 },
@@ -268,6 +278,12 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
             value={filters.job_id}
             onChange={(value) => setFilters((prev) => ({ ...prev, job_id: typeof value === 'number' ? value : undefined }))}
           />
+          <InputNumber
+            placeholder="Root 实例 ID"
+            min={1}
+            value={filters.root_instance_id}
+            onChange={(value) => setFilters((prev) => ({ ...prev, root_instance_id: typeof value === 'number' ? value : undefined }))}
+          />
           <Select
             allowClear
             placeholder="状态"
@@ -283,7 +299,7 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
           className="table-container"
           dataSource={list}
           loading={loading}
-          scroll={{ x: 1695 }}
+          scroll={{ x: 1845 }}
           pagination={{
             current: page,
             pageSize: size,
