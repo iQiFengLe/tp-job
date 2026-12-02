@@ -58,10 +58,23 @@ type HeartbeatReq struct {
 // InstanceID/JobID 用 wire.FlexInt64:多语言 worker 上报的数值 ID 实测类型不一致
 // (reportLog 发字符串、reportInstanceStatus 发数字),兼容两种写法,对齐 Jackson 宽松解析。
 type ReportInstanceStatusReq struct {
-	InstanceID     wire.FlexInt64 `json:"instanceId"`
-	JobID          wire.FlexInt64 `json:"jobId"`
-	InstanceStatus int            `json:"instanceStatus"`
-	Result         string         `json:"result"`
+	InstanceID      wire.FlexInt64 `json:"instanceId"`
+	JobID           wire.FlexInt64 `json:"jobId"`
+	InstanceStatus  int            `json:"instanceStatus"`
+	Result          string         `json:"result"`
+	Progress        *float64       `json:"progress,omitempty"`
+	ProgressMessage *string        `json:"progressMessage,omitempty"`
+}
+
+// ReportInstanceProgressReq worker 上报运行中实例处理进度(tp-job 扩展 PowerJob /server 协议)。
+// Progress 须在 0~100(最多保留 3 位小数);NotifyCallback=true 时同事务写入 event_status="progress" 回调。
+type ReportInstanceProgressReq struct {
+	InstanceID      wire.FlexInt64 `json:"instanceId"`
+	JobID           wire.FlexInt64 `json:"jobId"`
+	Progress        *float64       `json:"progress"`
+	ProgressMessage *string        `json:"progressMessage,omitempty"`
+	Result          *string        `json:"result,omitempty"`
+	NotifyCallback  bool           `json:"notifyCallback,omitempty"`
 }
 
 // LogReportReq worker 批量上报日志。

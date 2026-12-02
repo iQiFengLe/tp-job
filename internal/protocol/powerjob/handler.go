@@ -1,6 +1,7 @@
 package powerjob
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -29,6 +30,7 @@ func RegisterServer(r *gin.RouterGroup, d Deps) {
 	r.GET("/acquire", d.acquire)
 	r.POST("/workerHeartbeat", d.workerHeartbeat)
 	r.POST("/reportInstanceStatus", d.reportInstanceStatus)
+	r.POST("/reportInstanceProgress", d.reportInstanceProgress)
 	r.POST("/reportLog", d.reportLog)
 	r.POST("/queryJobCluster", d.queryJobCluster)
 }
@@ -99,7 +101,44 @@ func (d Deps) reportInstanceStatus(c *gin.Context) {
 		return
 	}
 	status, _ := WireToDomain(req.InstanceStatus)
-	_ = d.Instances.ReportStatus(int64(req.InstanceID), status, req.Result)
+	if err := d.Instances.ReportStatusWithProgress(int64(req.InstanceID), status, req.Result, req.Progress, req.ProgressMessage); err != nil {
+		if errors.Is(err, dservice.ErrInstanceValidate) {
+			c.JSON(http.StatusOK, AskFailed(err.Error()))
+			return
+		}
+	}
+	c.JSON(http.StatusOK, AskSucceedNil())
+}
+
+// reportInstanceProgress POST /server/reportInstanceProgress → AskResponse。
+// worker 上报运行中实例进度(0~100,最多 3 位小数),可选携带 progressMessage/result/notifyCallback。
+// 受终态守护保护;缺 progress 或越界返 AskFailed,脏 instanceId<=0 静默忽略(对齐 reportInstanceStatus)。
+func (d Deps) reportInstanceProgress(c *gin.Context) {
+	var req ReportInstanceProgressReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, AskFailed("参数错误"))
+		return
+	}
+	if req.Progress == nil {
+		c.JSON(http.StatusOK, AskFailed("progress 不能为空"))
+		return
+	}
+	if int64(req.InstanceID) <= 0 {
+		c.JSON(http.StatusOK, AskSucceedNil())
+		return
+	}
+	err := d.Instances.ReportProgress(int64(req.InstanceID), dservice.ProgressUpdate{
+		Progress:        *req.Progress,
+		ProgressMessage: req.ProgressMessage,
+		Result:          req.Result,
+		NotifyCallback:  req.NotifyCallback,
+	})
+	if err != nil {
+		if errors.Is(err, dservice.ErrInstanceValidate) {
+			c.JSON(http.StatusOK, AskFailed(err.Error()))
+			return
+		}
+	}
 	c.JSON(http.StatusOK, AskSucceedNil())
 }
 

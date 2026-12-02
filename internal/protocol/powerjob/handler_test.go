@@ -555,3 +555,114 @@ func TestOpenApiSetInstancePriority(t *testing.T) {
 		t.Fatal("实例不存在应 fail")
 	}
 }
+
+func TestReportInstanceProgress(t *testing.T) {
+	d, st, reg := newDeps(t)
+	cbBuilder := dispatch.NewCallbackBuilder(true)
+	sch := dispatch.NewScheduler(st, dispatch.New(reg, time.Second), d.IL, 50*time.Millisecond, discardLog(), cbBuilder)
+	d.Instances = dservice.NewInstanceService(st, sch, d.IL, cbBuilder)
+
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
+	_ = st.Job.Create(&domain.Job{ID: 10, AppID: 1, Name: "file", ExecuteType: "http", CallbackURL: "http://biz/cb"})
+	ins := &domain.Instance{JobID: 10, AppID: 1, Status: domain.StatusRunning, TriggerTime: time.Now()}
+	_ = st.Instance.Create(ins)
+
+	// 正常上报(字符串 instanceId + notifyCallback=true)
+	w := do(t, "POST", "/server/reportInstanceProgress", map[string]any{
+		"instanceId":      strconv.FormatInt(ins.ID, 10),
+		"jobId":           10,
+		"progress":        45.125,
+		"progressMessage": "chunk 9",
+		"result":          `{"ok":1}`,
+		"notifyCallback":  true,
+	}, d)
+	if w.Code != 200 {
+		t.Fatalf("应 200, got %d", w.Code)
+	}
+	var ask AskResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &ask)
+	if !ask.Success {
+		t.Fatalf("上报进度应成功: %+v", ask)
+	}
+	got, _ := st.Instance.Get(ins.ID)
+	if got.Progress != 45.125 || got.ProgressMessage != "chunk 9" || got.Result != `{"ok":1}` {
+		t.Fatalf("进度落库不符: %+v", got)
+	}
+	var cbCnt int64
+	st.DB.Model(&domain.Callback{}).Where("instance_id = ? AND event_status = ?", ins.ID, domain.CallbackEventProgress).Count(&cbCnt)
+	if cbCnt != 1 {
+		t.Fatalf("notifyCallback=true 应写入 1 条 progress 回调, got %d", cbCnt)
+	}
+
+	// 缺 progress → AskFailed
+	w = do(t, "POST", "/server/reportInstanceProgress", map[string]any{"instanceId": ins.ID}, d)
+	_ = json.Unmarshal(w.Body.Bytes(), &ask)
+	if ask.Success {
+		t.Fatal("缺少 progress 应返回 AskFailed")
+	}
+
+	// 越界 progress → AskFailed
+	for _, bad := range []float64{-1, 101} {
+		w = do(t, "POST", "/server/reportInstanceProgress", map[string]any{"instanceId": ins.ID, "progress": bad}, d)
+		_ = json.Unmarshal(w.Body.Bytes(), &ask)
+		if ask.Success {
+			t.Errorf("progress=%v 应返回 AskFailed", bad)
+		}
+	}
+
+	// instanceId<=0 → 静默 AskSucceedNil
+	w = do(t, "POST", "/server/reportInstanceProgress", map[string]any{"instanceId": 0, "progress": 10}, d)
+	_ = json.Unmarshal(w.Body.Bytes(), &ask)
+	if !ask.Success {
+		t.Fatalf("instanceId<=0 应静默成功, got %+v", ask)
+	}
+}
+
+func TestReportInstanceStatusWithProgress(t *testing.T) {
+	d, st, _ := newDeps(t)
+	ins := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusWaitingReceive, TriggerTime: time.Now()}
+	_ = st.Instance.Create(ins)
+
+	// running 附带 progress & progressMessage
+	w := do(t, "POST", "/server/reportInstanceStatus", map[string]any{
+		"instanceId":      ins.ID,
+		"instanceStatus":  WireRunning,
+		"progress":        20.5,
+		"progressMessage": "parsing",
+	}, d)
+	var ask AskResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &ask)
+	if !ask.Success {
+		t.Fatalf("running 带进度应成功: %+v", ask)
+	}
+	got, _ := st.Instance.Get(ins.ID)
+	if got.Status != domain.StatusRunning || got.Progress != 20.5 || got.ProgressMessage != "parsing" {
+		t.Fatalf("状态与进度落库不符: %+v", got)
+	}
+
+	// 非法 progress → AskFailed
+	w = do(t, "POST", "/server/reportInstanceStatus", map[string]any{
+		"instanceId":     ins.ID,
+		"instanceStatus": WireRunning,
+		"progress":       150,
+	}, d)
+	_ = json.Unmarshal(w.Body.Bytes(), &ask)
+	if ask.Success {
+		t.Fatal("非法 progress 应返 AskFailed")
+	}
+
+	// success 不带 progress 自动补 100
+	w = do(t, "POST", "/server/reportInstanceStatus", map[string]any{
+		"instanceId":     ins.ID,
+		"instanceStatus": WireSucceed,
+		"result":         "ok",
+	}, d)
+	_ = json.Unmarshal(w.Body.Bytes(), &ask)
+	if !ask.Success {
+		t.Fatalf("success 应成功: %+v", ask)
+	}
+	got, _ = st.Instance.Get(ins.ID)
+	if got.Progress != 100 {
+		t.Fatalf("success 未传 progress 应自动补 100, got %v", got.Progress)
+	}
+}

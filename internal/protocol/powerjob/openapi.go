@@ -94,27 +94,32 @@ type JobInfoDTO struct {
 	NextTriggerTime    int64  `json:"nextTriggerTime,omitempty"` // ms
 	StartTime          int64  `json:"startTime,omitempty"`       // ms 生效起始
 	EndTime            int64  `json:"endTime,omitempty"`         // ms 生效截止
-	Tag                string `json:"tag,omitempty"`
-	GmtCreate          int64  `json:"gmtCreate,omitempty"`   // ms
-	GmtModified        int64  `json:"gmtModified,omitempty"` // ms
+	Tag                string            `json:"tag,omitempty"`
+	CallbackURL        string            `json:"callbackUrl,omitempty"`
+	CallbackHeaders    map[string]string `json:"callbackHeaders,omitempty"`
+	GmtCreate          int64             `json:"gmtCreate,omitempty"`   // ms
+	GmtModified        int64             `json:"gmtModified,omitempty"` // ms
 }
 
-// InstanceInfoDTO 对齐 tech.powerjob.common.response.InstanceInfoDTO。
+// InstanceInfoDTO 对齐 tech.powerjob.common.response.InstanceInfoDTO(扩展 rootInstanceId / progress / progressMessage)。
 type InstanceInfoDTO struct {
-	JobID               int64  `json:"jobId"`
-	AppID               int64  `json:"appId"`
-	InstanceID          int64  `json:"instanceId"`
-	JobParams           string `json:"jobParams,omitempty"`
-	InstanceParams      string `json:"instanceParams,omitempty"`
-	Status              int    `json:"status"` // PowerJob 数字码
-	Result              string `json:"result,omitempty"`
-	ExpectedTriggerTime int64  `json:"expectedTriggerTime,omitempty"` // ms
-	ActualTriggerTime   int64  `json:"actualTriggerTime,omitempty"`   // ms
-	FinishedTime        int64  `json:"finishedTime,omitempty"`        // ms
-	TaskTrackerAddress  string `json:"taskTrackerAddress,omitempty"`
-	RunningTimes        int64  `json:"runningTimes,omitempty"`
-	GmtCreate           int64  `json:"gmtCreate,omitempty"`
-	GmtModified         int64  `json:"gmtModified,omitempty"`
+	JobID               int64   `json:"jobId"`
+	AppID               int64   `json:"appId"`
+	InstanceID          int64   `json:"instanceId"`
+	RootInstanceID      int64   `json:"rootInstanceId,omitempty"`
+	JobParams           string  `json:"jobParams,omitempty"`
+	InstanceParams      string  `json:"instanceParams,omitempty"`
+	Status              int     `json:"status"` // PowerJob 数字码
+	Progress            float64 `json:"progress"`
+	ProgressMessage     string  `json:"progressMessage,omitempty"`
+	Result              string  `json:"result,omitempty"`
+	ExpectedTriggerTime int64   `json:"expectedTriggerTime,omitempty"` // ms
+	ActualTriggerTime   int64   `json:"actualTriggerTime,omitempty"`   // ms
+	FinishedTime        int64   `json:"finishedTime,omitempty"`        // ms
+	TaskTrackerAddress  string  `json:"taskTrackerAddress,omitempty"`
+	RunningTimes        int64   `json:"runningTimes,omitempty"`
+	GmtCreate           int64   `json:"gmtCreate,omitempty"`
+	GmtModified         int64   `json:"gmtModified,omitempty"`
 }
 
 // TimeExprType 兼容 PowerJob timeExpressionType:原版客户端按枚举名发字符串("CRON"/"FIXED_DELAY"),
@@ -179,16 +184,19 @@ type SaveJobReq struct {
 	Concurrency        *int          `json:"concurrency,omitempty"`
 	InstanceTimeLimit  *int64        `json:"instanceTimeLimit,omitempty"`
 	InstanceRetryNum   *int          `json:"instanceRetryNum,omitempty"`
-	Enable             *bool         `json:"enable,omitempty"`
-	Tag                *string       `json:"tag,omitempty"`
+	Enable             *bool              `json:"enable,omitempty"`
+	Tag                *string            `json:"tag,omitempty"`
+	CallbackURL        *string            `json:"callbackUrl,omitempty"`
+	CallbackHeaders    *map[string]string `json:"callbackHeaders,omitempty"`
 }
 
-// RunJobReq 对齐 RunJobRequest(runJob2 body)。
+// RunJobReq 对齐 RunJobRequest(runJob2 body,扩展 callbackHeaders)。
 type RunJobReq struct {
-	JobID          *int64 `json:"jobId,omitempty"`
-	InstanceParams string `json:"instanceParams,omitempty"`
-	Delay          *int64 `json:"delay,omitempty"`
-	AppID          *int64 `json:"appId,omitempty"`
+	JobID           *int64            `json:"jobId,omitempty"`
+	InstanceParams  string            `json:"instanceParams,omitempty"`
+	Delay           *int64            `json:"delay,omitempty"`
+	AppID           *int64            `json:"appId,omitempty"`
+	CallbackHeaders map[string]string `json:"callbackHeaders,omitempty"`
 }
 
 // JobInfoQuery 对齐 tech.powerjob.common.request.query.JobInfoQuery(实现其常用子集)。
@@ -199,13 +207,15 @@ type JobInfoQuery struct {
 	TagEq       *string `json:"tagEq,omitempty"`
 }
 
-// InstancePageQuery 对齐 InstancePageQuery(+PowerPageQuery 的 index/pageSize)。
+// InstancePageQuery 对齐 InstancePageQuery(+PowerPageQuery 的 index/pageSize,扩展 rootInstanceIdEq / latestOnly)。
 type InstancePageQuery struct {
-	Index        int    `json:"index,omitempty"`
-	PageSize     int    `json:"pageSize,omitempty"`
-	InstanceIDEq *int64 `json:"instanceIdEq,omitempty"`
-	JobIDEq      *int64 `json:"jobIdEq,omitempty"`
-	StatusIn     []int  `json:"statusIn,omitempty"`
+	Index            int    `json:"index,omitempty"`
+	PageSize         int    `json:"pageSize,omitempty"`
+	InstanceIDEq     *int64 `json:"instanceIdEq,omitempty"`
+	RootInstanceIDEq *int64 `json:"rootInstanceIdEq,omitempty"`
+	LatestOnly       bool   `json:"latestOnly,omitempty"`
+	JobIDEq          *int64 `json:"jobIdEq,omitempty"`
+	StatusIn         []int  `json:"statusIn,omitempty"`
 }
 
 // PageResult 对齐 tech.powerjob.common.response.PageResult。
@@ -267,6 +277,7 @@ func jobToDTO(j *domain.Job) JobInfoDTO {
 	if j.Enabled {
 		status = 1
 	}
+	opts := j.ParseOptions()
 	return JobInfoDTO{
 		ID: j.ID, JobName: j.Name, JobDescription: j.Description, AppID: j.AppID, JobParams: j.JobParams,
 		TimeExpressionType: scheduleKindToWire(j.ScheduleKind),
@@ -281,6 +292,8 @@ func jobToDTO(j *domain.Job) JobInfoDTO {
 		StartTime:         ms(j.StartTime),
 		EndTime:           ms(j.EndTime),
 		Tag:               j.Tag,
+		CallbackURL:       j.CallbackURL,
+		CallbackHeaders:   opts.CallbackHeaders,
 		GmtCreate:         j.CreatedAt.UnixMilli(),
 		GmtModified:       j.UpdatedAt.UnixMilli(),
 	}
@@ -289,9 +302,12 @@ func jobToDTO(j *domain.Job) JobInfoDTO {
 func instanceToDTO(ins *domain.Instance, jobParams string) InstanceInfoDTO {
 	return InstanceInfoDTO{
 		JobID: ins.JobID, AppID: ins.AppID, InstanceID: ins.ID,
+		RootInstanceID:      domain.RootOf(ins),
 		JobParams:           jobParams,
 		InstanceParams:      ins.JobInstanceParams,
 		Status:              DomainToWire(ins.Status),
+		Progress:            ins.Progress,
+		ProgressMessage:     ins.ProgressMessage,
 		Result:              ins.Result,
 		ExpectedTriggerTime: ms(&ins.TriggerTime),
 		ActualTriggerTime:   ms(ins.StartTime),
@@ -491,6 +507,12 @@ func (d OpenApiDeps) saveJob(c *gin.Context) {
 		if r.EndTime != nil {
 			fields["end_time"] = msToTimePtr(r.EndTime)
 		}
+		if r.CallbackURL != nil {
+			fields["callback_url"] = *r.CallbackURL
+		}
+		if r.CallbackHeaders != nil {
+			fields["callback_headers"] = *r.CallbackHeaders
+		}
 		if err := d.Jobs.Update(appID, *r.ID, fields); err != nil {
 			c.JSON(http.StatusOK, ResultFail(err.Error()))
 			return
@@ -510,11 +532,17 @@ func (d OpenApiDeps) saveJob(c *gin.Context) {
 		c.JSON(http.StatusOK, ResultFail("提供 timeExpression 时必须同时指定 timeExpressionType"))
 		return
 	}
+	var opts domain.JobOptions
+	if r.CallbackHeaders != nil && len(*r.CallbackHeaders) > 0 {
+		opts.CallbackHeaders = *r.CallbackHeaders
+	}
 	job := &domain.Job{
 		AppID: appID, Name: name, ExecuteType: "http",
 		JobParams:      strOrDefault(r.JobParams),
 		Description:    strOrDefault(r.JobDescription),
 		Tag:            strOrDefault(r.Tag),
+		CallbackURL:    strOrDefault(r.CallbackURL),
+		Options:        opts.JSON(),
 		TimeoutSec:     int(int64Val(r.InstanceTimeLimit) / 1000),
 		ScheduleKind:   wireToScheduleKind(timeExprCode(r.TimeExpressionType)),
 		ScheduleExpr:   strOrDefault(r.TimeExpression),
@@ -570,6 +598,12 @@ func (d OpenApiDeps) exportJob(c *gin.Context) {
 		"instanceRetryNum":   dto.InstanceRetryNum,
 		"enable":             dto.Status == 1,
 		"tag":                dto.Tag,
+	}
+	if dto.CallbackURL != "" {
+		out["callbackUrl"] = dto.CallbackURL
+	}
+	if len(dto.CallbackHeaders) > 0 {
+		out["callbackHeaders"] = dto.CallbackHeaders
 	}
 	c.JSON(http.StatusOK, ResultOK(out))
 }
@@ -637,9 +671,65 @@ func priorityFromInstanceParams(params string) int {
 	}
 }
 
-// runJob POST /openApi/runJob(form:appId/jobId/instanceParams/delayMS|delay) → ResultDTO<Long>。
+// extractAndMergeCallbackHeaders 从 instanceParams JSON 提取并剥离 "callbackHeaders" 字段(防业务回调令牌泄露给 worker),
+// 再与顶层传入的 callbackHeaders 合并(顶层优先级高于 instanceParams)。
+// 非 JSON 或不含 "callbackHeaders" 的 instanceParams 原样透传不报错;但若含畸形 "callbackHeaders"(非对象/值非字符串)
+// 或 header 校验失败则显式返回 error。
+func extractAndMergeCallbackHeaders(instanceParams string, topLevel map[string]string) (cleanedParams string, merged map[string]string, err error) {
+	cleanedParams = instanceParams
+	var fromParam map[string]string
+	trimmed := strings.TrimSpace(instanceParams)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal([]byte(trimmed), &obj) == nil {
+			if rawHdrs, ok := obj["callbackHeaders"]; ok {
+				rawTrim := strings.TrimSpace(string(rawHdrs))
+				if rawTrim != "null" {
+					if len(rawTrim) == 0 || rawTrim[0] != '{' {
+						return "", nil, errors.New("instanceParams.callbackHeaders 必须是 JSON 字符串键值对象")
+					}
+					if err := json.Unmarshal(rawHdrs, &fromParam); err != nil {
+						return "", nil, fmt.Errorf("instanceParams.callbackHeaders 解析失败: %w", err)
+					}
+				}
+				delete(obj, "callbackHeaders")
+				b, mErr := json.Marshal(obj)
+				if mErr != nil {
+					return "", nil, mErr
+				}
+				cleanedParams = string(b)
+			}
+		}
+	}
+	var normParam, normTop map[string]string
+	if len(fromParam) > 0 {
+		normParam, err = domain.ValidateCallbackHeaders(fromParam, true)
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	if len(topLevel) > 0 {
+		normTop, err = domain.ValidateCallbackHeaders(topLevel, true)
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	if len(normParam) == 0 && len(normTop) == 0 {
+		return cleanedParams, nil, nil
+	}
+	merged = make(map[string]string, len(normParam)+len(normTop))
+	for k, v := range normParam {
+		merged[k] = v
+	}
+	for k, v := range normTop {
+		merged[k] = v
+	}
+	return cleanedParams, merged, nil
+}
+
+// runJob POST /openApi/runJob(form:appId/jobId/instanceParams/delayMS|delay/callbackHeaders) → ResultDTO<Long>。
 // 兼容客户端 delayMS 与 PowerJob 官方 delay(均毫秒)。instanceParams 可为 JSON 携带 priority
-// (见 priorityFromInstanceParams),其余仍按原样透传给 worker。
+// (见 priorityFromInstanceParams),callbackHeaders 支持独立 form 参数或从 instanceParams JSON 提取并剥离。
 func (d OpenApiDeps) runJob(c *gin.Context) {
 	if err := c.Request.ParseForm(); err != nil {
 		c.JSON(http.StatusOK, ResultFail("参数解析失败: "+err.Error()))
@@ -655,8 +745,25 @@ func (d OpenApiDeps) runJob(c *gin.Context) {
 	if delayMS == 0 {
 		delayMS = formInt64(c, "delay")
 	}
+	var topHeaders map[string]string
+	if rawHdrs := strings.TrimSpace(c.PostForm("callbackHeaders")); rawHdrs != "" {
+		if rawHdrs[0] != '{' {
+			c.JSON(http.StatusOK, ResultFail("callbackHeaders 必须是 JSON 对象"))
+			return
+		}
+		if err := json.Unmarshal([]byte(rawHdrs), &topHeaders); err != nil {
+			c.JSON(http.StatusOK, ResultFail("callbackHeaders 解析失败: "+err.Error()))
+			return
+		}
+	}
 	instanceParams := c.PostForm("instanceParams")
-	instanceID, err := d.Jobs.TriggerReturnInstance(appID, jobID, priorityFromInstanceParams(instanceParams), instanceParams, delayMS, "openapi-runJob")
+	priority := priorityFromInstanceParams(instanceParams)
+	cleanedParams, mergedHeaders, err := extractAndMergeCallbackHeaders(instanceParams, topHeaders)
+	if err != nil {
+		c.JSON(http.StatusOK, ResultFail("callbackHeaders 非法: "+err.Error()))
+		return
+	}
+	instanceID, err := d.Jobs.TriggerReturnInstanceWithHeaders(appID, jobID, priority, cleanedParams, delayMS, mergedHeaders, "openapi-runJob")
 	if err != nil {
 		c.JSON(http.StatusOK, ResultFail("触发失败: "+err.Error()))
 		return
@@ -665,7 +772,7 @@ func (d OpenApiDeps) runJob(c *gin.Context) {
 }
 
 // runJob2 POST /openApi/runJob2(JSON RunJobRequest) → PowerResultDTO<Long>。
-// instanceParams 可为 JSON 携带 priority(见 priorityFromInstanceParams),与 runJob 行为一致。
+// instanceParams 可为 JSON 携带 priority(见 priorityFromInstanceParams);callbackHeaders 支持顶层字段及从 instanceParams 提取剥离。
 func (d OpenApiDeps) runJob2(c *gin.Context) {
 	var r RunJobReq
 	if err := c.ShouldBindJSON(&r); err != nil {
@@ -685,7 +792,13 @@ func (d OpenApiDeps) runJob2(c *gin.Context) {
 	if r.Delay != nil {
 		delayMS = *r.Delay
 	}
-	instanceID, err := d.Jobs.TriggerReturnInstance(appID, jobID, priorityFromInstanceParams(r.InstanceParams), r.InstanceParams, delayMS, "openapi-runJob2")
+	priority := priorityFromInstanceParams(r.InstanceParams)
+	cleanedParams, mergedHeaders, err := extractAndMergeCallbackHeaders(r.InstanceParams, r.CallbackHeaders)
+	if err != nil {
+		c.JSON(http.StatusOK, PowerResultFail("callbackHeaders 非法: "+err.Error()))
+		return
+	}
+	instanceID, err := d.Jobs.TriggerReturnInstanceWithHeaders(appID, jobID, priority, cleanedParams, delayMS, mergedHeaders, "openapi-runJob2")
 	if err != nil {
 		c.JSON(http.StatusOK, PowerResultFail("触发失败: "+err.Error()))
 		return
@@ -695,8 +808,37 @@ func (d OpenApiDeps) runJob2(c *gin.Context) {
 
 // ===== Instance =====
 
+// resolveInstance 支持 instanceId 与 rootInstanceId 二选一查询(传 rootInstanceId 时返回重试链最新实例),
+// 并按可选 appId 做归属校验。
+func (d OpenApiDeps) resolveInstance(c *gin.Context) (*domain.Instance, error) {
+	instanceID := formInt64(c, "instanceId")
+	rootID := formInt64(c, "rootInstanceId")
+	if instanceID > 0 && rootID > 0 {
+		return nil, errors.New("instanceId 与 rootInstanceId 请二选一")
+	}
+	if instanceID <= 0 && rootID <= 0 {
+		return nil, errors.New("instanceId 或 rootInstanceId 必填")
+	}
+	var (
+		ins *domain.Instance
+		err error
+	)
+	if rootID > 0 {
+		ins, err = d.Instances.GetLatestByRoot(rootID)
+	} else {
+		ins, err = d.Instances.Get(instanceID)
+	}
+	if err != nil {
+		return nil, errors.New("实例不存在")
+	}
+	if appID := appIDFrom(c, nil); appID > 0 && ins.AppID != appID {
+		return nil, errors.New("实例不属于该 app")
+	}
+	return ins, nil
+}
+
 func (d OpenApiDeps) fetchInstanceStatus(c *gin.Context) {
-	ins, err := d.instanceBelongToApp(c, formInt64(c, "instanceId"))
+	ins, err := d.resolveInstance(c)
 	if err != nil {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
 		return
@@ -705,7 +847,7 @@ func (d OpenApiDeps) fetchInstanceStatus(c *gin.Context) {
 }
 
 func (d OpenApiDeps) fetchInstanceInfo(c *gin.Context) {
-	ins, err := d.instanceBelongToApp(c, formInt64(c, "instanceId"))
+	ins, err := d.resolveInstance(c)
 	if err != nil {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
 		return
@@ -806,6 +948,28 @@ func (d OpenApiDeps) queryInstance(c *gin.Context) {
 			c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
 			return
 		}
+		if appID := appIDFrom(c, nil); appID > 0 && ins.AppID != appID {
+			c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
+			return
+		}
+		jobParams := ""
+		if job, err := d.Jobs.Get(ins.AppID, ins.JobID); err == nil {
+			jobParams = job.JobParams
+		}
+		c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, TotalItems: 1, TotalPages: 1, Data: []InstanceInfoDTO{instanceToDTO(ins, jobParams)}}))
+		return
+	}
+	// 按 rootInstanceId 只查最新一条
+	if q.RootInstanceIDEq != nil && q.LatestOnly {
+		ins, err := d.Instances.GetLatestByRoot(*q.RootInstanceIDEq)
+		if err != nil {
+			c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
+			return
+		}
+		if appID := appIDFrom(c, nil); appID > 0 && ins.AppID != appID {
+			c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
+			return
+		}
 		jobParams := ""
 		if job, err := d.Jobs.Get(ins.AppID, ins.JobID); err == nil {
 			jobParams = job.JobParams
@@ -817,6 +981,9 @@ func (d OpenApiDeps) queryInstance(c *gin.Context) {
 	f := repository.InstanceFilter{Page: q.Index + 1, Size: q.PageSize}
 	if q.JobIDEq != nil {
 		f.JobID = *q.JobIDEq
+	}
+	if q.RootInstanceIDEq != nil {
+		f.RootID = *q.RootInstanceIDEq
 	}
 	if appID := appIDFrom(c, nil); appID > 0 {
 		f.AppID = appID

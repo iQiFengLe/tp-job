@@ -1,6 +1,20 @@
 package powerjob
 
-import "testing"
+import (
+	"bytes"
+	"encoding/json"
+	"net/http/httptest"
+	"net/url"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"tp-job/internal/domain"
+)
 
 // TestPriorityFromInstanceParams 锁定 instanceParams 内 JSON priority 的解析与容错。
 // 约定:非 JSON / 无 priority / 类型不可识别一律回退 0(保持原触发行为)。
@@ -30,5 +44,315 @@ func TestPriorityFromInstanceParams(t *testing.T) {
 				t.Fatalf("priorityFromInstanceParams(%q) = %d, want %d", tc.params, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestOpenApiSaveAndFetchJobCallbackHeaders(t *testing.T) {
+	d, st := newOpenApiDeps(t)
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
+
+	g := gin.New()
+	RegisterOpenApi(g.Group("/openApi"), d)
+	postJSON := func(path string, body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest("POST", path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		return w
+	}
+	postForm := func(path string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", path, strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		return w
+	}
+
+	// saveJob 创建含 callbackUrl & callbackHeaders
+	w := postJSON("/openApi/saveJob", map[string]any{
+		"appId": 1, "jobName": "file-job", "enable": true,
+		"callbackUrl":     "https://biz.example.com/hook",
+		"callbackHeaders": map[string]string{"x-api-key": "k1"},
+	})
+	var createResp ResultDTO
+	_ = json.Unmarshal(w.Body.Bytes(), &createResp)
+	if !createResp.Success {
+		t.Fatalf("saveJob 创建应成功: %+v", createResp)
+	}
+	jobID := int64(createResp.Data.(float64))
+
+	// fetchJob 回显 callbackUrl & callbackHeaders
+	w = postForm("/openApi/fetchJob", url.Values{"appId": {"1"}, "jobId": {strconv.FormatInt(jobID, 10)}})
+	var fetchResp struct {
+		Success bool       `json:"success"`
+		Data    JobInfoDTO `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &fetchResp)
+	if !fetchResp.Success || fetchResp.Data.CallbackURL != "https://biz.example.com/hook" ||
+		!reflect.DeepEqual(fetchResp.Data.CallbackHeaders, map[string]string{"X-Api-Key": "k1"}) {
+		t.Fatalf("fetchJob 回显不符: %+v", fetchResp)
+	}
+
+	// exportJob 同步输出 callbackUrl & callbackHeaders
+	w = postForm("/openApi/exportJob", url.Values{"appId": {"1"}, "jobId": {strconv.FormatInt(jobID, 10)}})
+	var expResp struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &expResp)
+	if !expResp.Success || expResp.Data["callbackUrl"] != "https://biz.example.com/hook" || expResp.Data["callbackHeaders"] == nil {
+		t.Fatalf("exportJob 缺少 callbackUrl/callbackHeaders: %+v", expResp)
+	}
+
+	// saveJob 更新不传 callbackHeaders → 保持原值
+	w = postJSON("/openApi/saveJob", map[string]any{"id": jobID, "appId": 1, "jobDescription": "updated"})
+	var updResp ResultDTO
+	_ = json.Unmarshal(w.Body.Bytes(), &updResp)
+	if !updResp.Success {
+		t.Fatalf("saveJob 更新失败: %+v", updResp)
+	}
+	gotJob, _ := st.Job.Get(1, jobID)
+	if !reflect.DeepEqual(gotJob.ParseOptions().CallbackHeaders, map[string]string{"X-Api-Key": "k1"}) {
+		t.Fatalf("未传 callbackHeaders 应保留原值: %+v", gotJob.ParseOptions())
+	}
+
+	// saveJob 传空 callbackHeaders: {} → 清空
+	w = postJSON("/openApi/saveJob", map[string]any{"id": jobID, "appId": 1, "callbackHeaders": map[string]string{}})
+	_ = json.Unmarshal(w.Body.Bytes(), &updResp)
+	if !updResp.Success {
+		t.Fatalf("saveJob 清空 callbackHeaders 失败: %+v", updResp)
+	}
+	gotJob, _ = st.Job.Get(1, jobID)
+	if len(gotJob.ParseOptions().CallbackHeaders) != 0 {
+		t.Fatalf("传 {} 应清空 callbackHeaders: %+v", gotJob.ParseOptions())
+	}
+}
+
+func TestOpenApiRunJobCallbackHeadersAndStripping(t *testing.T) {
+	d, st := newOpenApiDeps(t)
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
+	job := &domain.Job{AppID: 1, Name: "j", ScheduleKind: "api", ExecuteType: "http", Enabled: true}
+	_ = d.Jobs.Create(job)
+
+	g := gin.New()
+	RegisterOpenApi(g.Group("/openApi"), d)
+	postForm := func(path string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", path, strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		return w
+	}
+	postJSON := func(path string, body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest("POST", path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. runJob form callbackHeaders + 非 JSON instanceParams 原样透传
+	w := postForm("/openApi/runJob", url.Values{
+		"appId":           {"1"},
+		"jobId":           {strconv.FormatInt(job.ID, 10)},
+		"instanceParams":  {"file-123"},
+		"callbackHeaders": {`{"x-auth":"tok1"}`},
+	})
+	var res ResultDTO
+	_ = json.Unmarshal(w.Body.Bytes(), &res)
+	if !res.Success {
+		t.Fatalf("runJob 应成功: %+v", res)
+	}
+	ins1, _ := st.Instance.Get(int64(res.Data.(float64)))
+	if ins1.JobInstanceParams != "file-123" {
+		t.Fatalf("普通非 JSON instanceParams 应原样透传, got %q", ins1.JobInstanceParams)
+	}
+	if !reflect.DeepEqual(ins1.ParseCallbackHeaders(), map[string]string{"X-Auth": "tok1"}) {
+		t.Fatalf("runJob callbackHeaders 落库不符: %+v", ins1.ParseCallbackHeaders())
+	}
+
+	// 2. runJob2 instanceParams 含 callbackHeaders + 顶层 callbackHeaders 覆盖并从 instanceParams 剥离
+	w = postJSON("/openApi/runJob2", map[string]any{
+		"appId":           1,
+		"jobId":           job.ID,
+		"instanceParams":  `{"fileId":9,"callbackHeaders":{"X-A":"from-param","X-B":"keep"}}`,
+		"callbackHeaders": map[string]string{"x-a": "from-top"},
+	})
+	var pRes PowerResultDTO
+	_ = json.Unmarshal(w.Body.Bytes(), &pRes)
+	if !pRes.Success {
+		t.Fatalf("runJob2 应成功: %+v", pRes)
+	}
+	ins2, _ := st.Instance.Get(int64(pRes.Data.(float64)))
+	if strings.Contains(ins2.JobInstanceParams, "callbackHeaders") || strings.Contains(ins2.JobInstanceParams, "from-param") {
+		t.Fatalf("instanceParams 中的 callbackHeaders 应被剥离防泄露给 worker, got %q", ins2.JobInstanceParams)
+	}
+	var parsedParams map[string]any
+	if err := json.Unmarshal([]byte(ins2.JobInstanceParams), &parsedParams); err != nil || parsedParams["fileId"] != float64(9) {
+		t.Fatalf("剥离后其余业务字段应保留, got %q", ins2.JobInstanceParams)
+	}
+	wantHdrs := map[string]string{"X-A": "from-top", "X-B": "keep"}
+	if !reflect.DeepEqual(ins2.ParseCallbackHeaders(), wantHdrs) {
+		t.Fatalf("顶层与 instanceParams 合并结果不符: got=%v want=%v", ins2.ParseCallbackHeaders(), wantHdrs)
+	}
+
+	// 3. 非法 form callbackHeaders / 非法 instanceParams.callbackHeaders / 保留头均应 fail 且不创建实例
+	var beforeCnt int64
+	st.DB.Model(&domain.Instance{}).Count(&beforeCnt)
+
+	w = postForm("/openApi/runJob", url.Values{"appId": {"1"}, "jobId": {strconv.FormatInt(job.ID, 10)}, "callbackHeaders": {"not-json"}})
+	_ = json.Unmarshal(w.Body.Bytes(), &res)
+	if res.Success {
+		t.Error("非法 form callbackHeaders 应 fail")
+	}
+	w = postJSON("/openApi/runJob2", map[string]any{"appId": 1, "jobId": job.ID, "instanceParams": `{"callbackHeaders":"bad"}`})
+	_ = json.Unmarshal(w.Body.Bytes(), &pRes)
+	if pRes.Success {
+		t.Error("非对象 instanceParams.callbackHeaders 应 fail")
+	}
+	w = postJSON("/openApi/runJob2", map[string]any{"appId": 1, "jobId": job.ID, "callbackHeaders": map[string]string{"Host": "evil"}})
+	_ = json.Unmarshal(w.Body.Bytes(), &pRes)
+	if pRes.Success {
+		t.Error("保留头 Host 应 fail")
+	}
+
+	var afterCnt int64
+	st.DB.Model(&domain.Instance{}).Count(&afterCnt)
+	if afterCnt != beforeCnt {
+		t.Fatalf("非法回调头不应创建实例: before=%d after=%d", beforeCnt, afterCnt)
+	}
+}
+
+func TestOpenApiFetchInstanceBySingleAndRoot(t *testing.T) {
+	d, st := newOpenApiDeps(t)
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
+	_ = st.App.Create(&domain.App{ID: 2, AppName: "b"})
+	root := &domain.Instance{JobID: 10, AppID: 1, Status: domain.StatusFailed, Progress: 0, TriggerTime: time.Now()}
+	_ = st.Instance.Create(root)
+
+	g := gin.New()
+	RegisterOpenApi(g.Group("/openApi"), d)
+	postForm := func(path string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", path, strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. 未重试时按 rootInstanceId 查应返回 root 本身, 且 JSON 显式包含 "progress":0
+	w := postForm("/openApi/fetchInstanceInfo", url.Values{"rootInstanceId": {strconv.FormatInt(root.ID, 10)}})
+	if !strings.Contains(w.Body.String(), `"progress":0`) {
+		t.Fatalf("progress=0 时 JSON 应显式输出 progress:0, body=%s", w.Body.String())
+	}
+	var infoResp struct {
+		Success bool            `json:"success"`
+		Data    InstanceInfoDTO `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &infoResp)
+	if !infoResp.Success || infoResp.Data.InstanceID != root.ID || infoResp.Data.RootInstanceID != root.ID {
+		t.Fatalf("未重试 rootInstanceId 查询不符: %+v", infoResp)
+	}
+
+	// 2. 增加重试子实例后: rootInstanceId 查最新子实例, instanceId 查原实例
+	r1 := &domain.Instance{
+		JobID: 10, AppID: 1, Status: domain.StatusRunning, RetryIndex: 1, RootInstanceID: root.ID,
+		Progress: 60.5, ProgressMessage: "step2", TriggerTime: time.Now().Add(time.Second),
+	}
+	_ = st.Instance.Create(r1)
+
+	w = postForm("/openApi/fetchInstanceInfo", url.Values{"rootInstanceId": {strconv.FormatInt(root.ID, 10)}})
+	_ = json.Unmarshal(w.Body.Bytes(), &infoResp)
+	if !infoResp.Success || infoResp.Data.InstanceID != r1.ID || infoResp.Data.RootInstanceID != root.ID ||
+		infoResp.Data.Progress != 60.5 || infoResp.Data.ProgressMessage != "step2" {
+		t.Fatalf("重试后 rootInstanceId 应返最新子实例: %+v", infoResp)
+	}
+
+	// fetchInstanceStatus 也支持 rootInstanceId
+	w = postForm("/openApi/fetchInstanceStatus", url.Values{"rootInstanceId": {strconv.FormatInt(root.ID, 10)}})
+	var stResp ResultDTO
+	_ = json.Unmarshal(w.Body.Bytes(), &stResp)
+	if !stResp.Success || int(stResp.Data.(float64)) != WireRunning {
+		t.Fatalf("fetchInstanceStatus(rootInstanceId) 应返 running(3), got %+v", stResp)
+	}
+
+	// 传单个 instanceId=root.ID 仍返回 root
+	w = postForm("/openApi/fetchInstanceInfo", url.Values{"instanceId": {strconv.FormatInt(root.ID, 10)}})
+	_ = json.Unmarshal(w.Body.Bytes(), &infoResp)
+	if !infoResp.Success || infoResp.Data.InstanceID != root.ID {
+		t.Fatalf("传单个 instanceId 应返该实例, got %+v", infoResp)
+	}
+
+	// 同时传 instanceId 与 rootInstanceId → fail
+	w = postForm("/openApi/fetchInstanceInfo", url.Values{
+		"instanceId": {strconv.FormatInt(root.ID, 10)}, "rootInstanceId": {strconv.FormatInt(root.ID, 10)},
+	})
+	var failResp ResultDTO
+	_ = json.Unmarshal(w.Body.Bytes(), &failResp)
+	if failResp.Success {
+		t.Error("同时传 instanceId 和 rootInstanceId 应 fail")
+	}
+
+	// 两者都不传 → fail
+	w = postForm("/openApi/fetchInstanceInfo", url.Values{})
+	_ = json.Unmarshal(w.Body.Bytes(), &failResp)
+	if failResp.Success {
+		t.Error("未传 instanceId/rootInstanceId 应 fail")
+	}
+
+	// 跨 appId 归属校验 → fail
+	w = postForm("/openApi/fetchInstanceInfo", url.Values{
+		"rootInstanceId": {strconv.FormatInt(root.ID, 10)}, "appId": {"2"},
+	})
+	_ = json.Unmarshal(w.Body.Bytes(), &failResp)
+	if failResp.Success {
+		t.Error("跨 app 查询应 fail")
+	}
+}
+
+func TestOpenApiQueryInstanceRootAndLatestOnly(t *testing.T) {
+	d, st := newOpenApiDeps(t)
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
+	root := &domain.Instance{JobID: 10, AppID: 1, Status: domain.StatusFailed, TriggerTime: time.Now()}
+	_ = st.Instance.Create(root)
+	r1 := &domain.Instance{
+		JobID: 10, AppID: 1, Status: domain.StatusRunning, RetryIndex: 1, RootInstanceID: root.ID,
+		Progress: 75.25, ProgressMessage: "almost", TriggerTime: time.Now().Add(time.Second),
+	}
+	_ = st.Instance.Create(r1)
+
+	g := gin.New()
+	RegisterOpenApi(g.Group("/openApi"), d)
+	postJSON := func(body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest("POST", "/openApi/queryInstance", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		return w
+	}
+
+	// latestOnly=false: 整条链 2 条(含根与子)
+	w := postJSON(map[string]any{"rootInstanceIdEq": root.ID, "latestOnly": false})
+	var resp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			TotalItems int64             `json:"totalItems"`
+			Data       []InstanceInfoDTO `json:"data"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if !resp.Success || resp.Data.TotalItems != 2 || len(resp.Data.Data) != 2 {
+		t.Fatalf("latestOnly=false 应返回整条链 2 条: %+v", resp)
+	}
+
+	// latestOnly=true: 仅最新 1 条 r1
+	w = postJSON(map[string]any{"rootInstanceIdEq": root.ID, "latestOnly": true})
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if !resp.Success || resp.Data.TotalItems != 1 || len(resp.Data.Data) != 1 ||
+		resp.Data.Data[0].InstanceID != r1.ID || resp.Data.Data[0].Progress != 75.25 {
+		t.Fatalf("latestOnly=true 应只返最新子实例 r1: %+v", resp)
 	}
 }
