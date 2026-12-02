@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tp-job/internal/auth"
+	"tp-job/internal/domain"
 	"tp-job/internal/dservice"
 	"tp-job/internal/protocol/powerjob"
 	"tp-job/internal/repository"
@@ -257,11 +258,32 @@ func (d Deps) triggerJob(c *gin.Context) {
 	appID := paramInt64(c, "appId")
 	id := paramInt64(c, "id")
 	priority, _ := strconv.Atoi(c.DefaultQuery("priority", "0"))
-	if err := d.Jobs.Trigger(appID, id, priority, c.Query("instance_params"), "api"); err != nil {
-		fail(c, notFoundStatus(err), err.Error())
+	instanceParams := c.Query("instance_params")
+	var callbackHeaders map[string]string
+	if c.Request.ContentLength > 0 {
+		var req TriggerJobReq
+		if err := c.ShouldBindJSON(&req); err != nil {
+			fail(c, http.StatusBadRequest, "参数错误: "+err.Error())
+			return
+		}
+		if req.Priority != nil {
+			priority = *req.Priority
+		}
+		if req.InstanceParams != nil {
+			instanceParams = *req.InstanceParams
+		}
+		callbackHeaders = req.CallbackHeaders
+	}
+	insID, err := d.Jobs.TriggerReturnInstanceWithHeaders(appID, id, priority, instanceParams, 0, callbackHeaders, "api")
+	if err != nil {
+		if isSentinel(err, dservice.ErrJobNotFound) {
+			fail(c, http.StatusNotFound, err.Error())
+			return
+		}
+		fail(c, badStatus(err), err.Error())
 		return
 	}
-	ok(c, gin.H{"id": id, "triggered": true, "priority": priority})
+	ok(c, gin.H{"id": id, "instance_id": insID, "triggered": true, "priority": priority})
 }
 
 // importPowerJob POST /apps/:appId/jobs/import-powerjob(仅 admin):
@@ -292,10 +314,11 @@ func (d Deps) importPowerJob(c *gin.Context) {
 func (d Deps) listInstances(c *gin.Context) {
 	page, size := parsePage(c)
 	f := repository.InstanceFilter{
-		AppID: paramInt64(c, "appId"),
-		JobID: paramInt64Query(c, "job_id"),
+		AppID:  paramInt64(c, "appId"),
+		JobID:  paramInt64Query(c, "job_id"),
 		Status: c.Query("status"),
-		Page: page, Size: size,
+		RootID: paramInt64Query(c, "root_instance_id"),
+		Page:   page, Size: size,
 	}
 	list, total, err := d.Store.Instance.List(f)
 	if err != nil {
@@ -352,9 +375,19 @@ func (d Deps) instanceStats(c *gin.Context) {
 }
 
 func (d Deps) getInstance(c *gin.Context) {
-	// 经 GetInApp 校验实例归属 :appId,防 app 角色越权读其他 app 实例
-	// (AppScope 只校验 :appId 路径参数,不校验 :iid 归属)。
-	ins, err := d.Instances.GetInApp(paramInt64(c, "appId"), paramInt64(c, "iid"))
+	// 经 GetInApp / GetLatestByRootInApp 校验实例归属 :appId,防 app 角色越权读其他 app 实例
+	// (AppScope 只校验 :appId 路径参数,不校验 :iid 归属)。?by=root 时按 rootInstanceId 查重试链最新实例。
+	appID := paramInt64(c, "appId")
+	iid := paramInt64(c, "iid")
+	var (
+		ins *domain.Instance
+		err error
+	)
+	if c.Query("by") == "root" {
+		ins, err = d.Instances.GetLatestByRootInApp(appID, iid)
+	} else {
+		ins, err = d.Instances.GetInApp(appID, iid)
+	}
 	if err != nil {
 		fail(c, notFoundStatus(err), err.Error())
 		return

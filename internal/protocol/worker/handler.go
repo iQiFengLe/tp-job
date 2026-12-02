@@ -26,6 +26,7 @@ type Deps struct {
 func Register(r *gin.RouterGroup, d Deps) {
 	r.POST("/heartbeat", d.heartbeat)
 	r.POST("/instances/:iid/status", d.reportStatus)
+	r.POST("/instances/:iid/progress", d.reportProgress)
 	r.POST("/instances/:iid/logs", d.reportLog)
 }
 
@@ -80,7 +81,40 @@ func (d Deps) reportStatus(c *gin.Context) {
 		fail(c, http.StatusForbidden, "worker 与实例绑定不一致,拒绝状态上报")
 		return
 	}
-	if err := d.Instances.ReportStatus(iid, req.Status, req.Result); err != nil {
+	if err := d.Instances.ReportStatusWithProgress(iid, req.Status, req.Result, req.Progress, req.ProgressMessage); err != nil {
+		fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	ok(c, gin.H{"ok": true})
+}
+
+// reportProgress worker 上报运行中实例处理进度。归属校验同 reportStatus(403),终态守护由 dservice 兜底。
+func (d Deps) reportProgress(c *gin.Context) {
+	iid := paramInt64(c, "iid")
+	var req ReportProgressReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		fail(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	ins, err := d.Instances.Get(iid)
+	if err != nil {
+		fail(c, http.StatusNotFound, err.Error())
+		return
+	}
+	if ins.WorkerAddress == "" || req.WorkerAddress != ins.WorkerAddress {
+		fail(c, http.StatusForbidden, "worker 与实例绑定不一致,拒绝进度上报")
+		return
+	}
+	if req.Progress == nil {
+		fail(c, http.StatusBadRequest, "progress 不能为空")
+		return
+	}
+	if err := d.Instances.ReportProgress(iid, dservice.ProgressUpdate{
+		Progress:        *req.Progress,
+		ProgressMessage: req.ProgressMessage,
+		Result:          req.Result,
+		NotifyCallback:  req.NotifyCallback,
+	}); err != nil {
 		fail(c, http.StatusBadRequest, err.Error())
 		return
 	}

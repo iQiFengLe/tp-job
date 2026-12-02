@@ -31,9 +31,20 @@ type HeartbeatReq struct {
 //     running→running 幂等,重复上报无副作用。running 丢失会致服务端不知 worker 已在执行 → 接收超时
 //     误杀重派 → 重复执行,故 running 与终态一样必须可靠送达。logs 为非关键日志,失败可丢。
 type ReportStatusReq struct {
-	WorkerAddress string `json:"workerAddress"`
-	Status        string `json:"status"`
-	Result        string `json:"result"`
+	WorkerAddress   string   `json:"workerAddress"`
+	Status          string   `json:"status"`
+	Result          string   `json:"result"`
+	Progress        *float64 `json:"progress,omitempty"`
+	ProgressMessage *string  `json:"progressMessage,omitempty"`
+}
+
+// ReportProgressReq worker 上报运行中实例处理进度(0~100,最多 3 位小数)。
+type ReportProgressReq struct {
+	WorkerAddress   string   `json:"workerAddress"`
+	Progress        *float64 `json:"progress"`
+	ProgressMessage *string  `json:"progressMessage,omitempty"`
+	Result          *string  `json:"result,omitempty"`
+	NotifyCallback  bool     `json:"notifyCallback,omitempty"`
 }
 
 // ReportLogReq worker 上报一条执行日志。

@@ -357,3 +357,123 @@ func TestOwnInstanceStats(t *testing.T) {
 		t.Fatalf("非法 hours 应回退 24h 窗口: %+v", data)
 	}
 }
+
+func TestJobCallbackHeadersCRUD(t *testing.T) {
+	d, _ := newDeps(t)
+	req(t, "POST", "/api/apps", CreateAppReq{AppName: "a", Password: "p"}, d)
+
+	// 创建带合法 callback_headers
+	w := req(t, "POST", "/api/apps/1/jobs", CreateJobReq{
+		Name: "j", ScheduleKind: "api", CallbackURL: "https://biz/cb",
+		CallbackHeaders: map[string]string{"x-api-key": "k1"},
+	}, d)
+	if w.Code != http.StatusOK {
+		t.Fatalf("创建 job 应 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	data := bodyData(t, w)["data"].(map[string]any)
+	hdrs := data["callback_headers"].(map[string]any)
+	if hdrs["X-Api-Key"] != "k1" {
+		t.Fatalf("创建回显 callback_headers 不符: %+v", data)
+	}
+	jobID := strconv.FormatInt(int64(data["id"].(float64)), 10)
+
+	// 非法保留头 → 400
+	wBad := req(t, "POST", "/api/apps/1/jobs", CreateJobReq{
+		Name: "bad", ScheduleKind: "api", CallbackHeaders: map[string]string{"Host": "evil"},
+	}, d)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("非法保留头应 400, got %d", wBad.Code)
+	}
+
+	// 更新清空 callback_headers
+	empty := map[string]string{}
+	wUpd := req(t, "PUT", "/api/apps/1/jobs/"+jobID, UpdateJobReq{CallbackHeaders: &empty}, d)
+	if wUpd.Code != http.StatusOK {
+		t.Fatalf("更新清空应 200, got %d body=%s", wUpd.Code, wUpd.Body.String())
+	}
+	wGet := req(t, "GET", "/api/apps/1/jobs/"+jobID, nil, d)
+	gotData := bodyData(t, wGet)["data"].(map[string]any)
+	if _, exists := gotData["callback_headers"]; exists {
+		t.Fatalf("清空后不应再输出 callback_headers: %+v", gotData)
+	}
+}
+
+func TestTriggerJobWithJSONBodyCallbackHeaders(t *testing.T) {
+	d, st := newDeps(t)
+	req(t, "POST", "/api/apps", CreateAppReq{AppName: "a", Password: "p"}, d)
+	wJob := req(t, "POST", "/api/apps/1/jobs", CreateJobReq{Name: "j", ScheduleKind: "api"}, d)
+	jobID := strconv.FormatInt(int64(bodyData(t, wJob)["data"].(map[string]any)["id"].(float64)), 10)
+
+	// JSON body 触发带 callback_headers
+	p := 3
+	params := "file-params"
+	w := req(t, "POST", "/api/apps/1/jobs/"+jobID+"/trigger", TriggerJobReq{
+		Priority: &p, InstanceParams: &params, CallbackHeaders: map[string]string{"x-req": "r1"},
+	}, d)
+	if w.Code != http.StatusOK {
+		t.Fatalf("JSON body 触发应 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	data := bodyData(t, w)["data"].(map[string]any)
+	insID := int64(data["instance_id"].(float64))
+	ins, err := st.Instance.Get(insID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ins.Priority != 3 || ins.JobInstanceParams != "file-params" || ins.ParseCallbackHeaders()["X-Req"] != "r1" {
+		t.Fatalf("JSON 触发实例字段不符: %+v hdrs=%v", ins, ins.ParseCallbackHeaders())
+	}
+
+	// 非法 callback_headers → 400 (不是 500)
+	wBad := req(t, "POST", "/api/apps/1/jobs/"+jobID+"/trigger", TriggerJobReq{
+		CallbackHeaders: map[string]string{"Host": "evil"},
+	}, d)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("非法回调头触发应 400, got %d body=%s", wBad.Code, wBad.Body.String())
+	}
+
+	// 兼容既有 query 参数触发
+	wOld := req(t, "POST", "/api/apps/1/jobs/"+jobID+"/trigger?priority=5&instance_params=old", nil, d)
+	if wOld.Code != http.StatusOK {
+		t.Fatalf("旧 query 触发应 200, got %d", wOld.Code)
+	}
+}
+
+func TestInstancesQueryProgressAndByRoot(t *testing.T) {
+	d, st := newDeps(t)
+	req(t, "POST", "/api/apps", CreateAppReq{AppName: "a", Password: "p"}, d)
+	req(t, "POST", "/api/apps", CreateAppReq{AppName: "b", Password: "p"}, d)
+
+	root := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusFailed, Progress: 20, TriggerTime: time.Now()}
+	_ = st.Instance.Create(root)
+	child := &domain.Instance{
+		JobID: 1, AppID: 1, Status: domain.StatusRunning, RetryIndex: 1, RootInstanceID: root.ID,
+		Progress: 82.345, ProgressMessage: "uploading", TriggerTime: time.Now().Add(time.Second),
+	}
+	_ = st.Instance.Create(child)
+
+	// GET /instances/:rootId?by=root → 返回最新子实例含进度
+	w := req(t, "GET", "/api/apps/1/instances/"+strconv.FormatInt(root.ID, 10)+"?by=root", nil, d)
+	if w.Code != http.StatusOK {
+		t.Fatalf("by=root 应 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	data := bodyData(t, w)["data"].(map[string]any)
+	if int64(data["id"].(float64)) != child.ID || data["progress"].(float64) != 82.345 || data["progress_message"] != "uploading" {
+		t.Fatalf("by=root 返回不符: %+v", data)
+	}
+
+	// 跨 app by=root → 404
+	w404 := req(t, "GET", "/api/apps/2/instances/"+strconv.FormatInt(root.ID, 10)+"?by=root", nil, d)
+	if w404.Code != http.StatusNotFound {
+		t.Fatalf("跨 app by=root 应 404, got %d", w404.Code)
+	}
+
+	// GET /instances?root_instance_id=root.ID → 含根与子共 2 条
+	wList := req(t, "GET", "/api/apps/1/instances?root_instance_id="+strconv.FormatInt(root.ID, 10), nil, d)
+	if wList.Code != http.StatusOK {
+		t.Fatalf("列表 root_instance_id 过滤应 200, got %d", wList.Code)
+	}
+	listData := bodyData(t, wList)["data"].(map[string]any)
+	if int64(listData["total"].(float64)) != 2 {
+		t.Fatalf("root_instance_id 过滤应返回整条链 2 条, got %+v", listData)
+	}
+}

@@ -163,4 +163,89 @@ func TestReportLog(t *testing.T) {
 	}
 }
 
+func TestReportProgress(t *testing.T) {
+	d, st, _ := newDeps(t)
+	d.Apps.Create("a", "p", 0)
+	ins := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusRunning, WorkerAddress: "real:9000"}
+	_ = st.Instance.Create(ins)
+
+	g := gin.New()
+	Register(g.Group("/worker"), d)
+
+	p := 55.25
+	msg := "half"
+	resp := postJSON(t, g, "/worker/instances/"+itoa(ins.ID)+"/progress", ReportProgressReq{
+		WorkerAddress: "real:9000", Progress: &p, ProgressMessage: &msg, NotifyCallback: false,
+	})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("合法进度上报应 200, got %d body=%s", resp.Code, resp.Body.String())
+	}
+	got, _ := st.Instance.Get(ins.ID)
+	if got.Progress != 55.25 || got.ProgressMessage != "half" {
+		t.Fatalf("进度落库不符: %+v", got)
+	}
+
+	// worker 不一致 → 403
+	resp403 := postJSON(t, g, "/worker/instances/"+itoa(ins.ID)+"/progress", ReportProgressReq{
+		WorkerAddress: "spoof:9000", Progress: &p,
+	})
+	if resp403.Code != http.StatusForbidden {
+		t.Fatalf("worker 不一致应 403, got %d", resp403.Code)
+	}
+
+	// 实例不存在 → 404
+	resp404 := postJSON(t, g, "/worker/instances/99999/progress", ReportProgressReq{
+		WorkerAddress: "real:9000", Progress: &p,
+	})
+	if resp404.Code != http.StatusNotFound {
+		t.Fatalf("不存在实例应 404, got %d", resp404.Code)
+	}
+
+	// 缺 progress / 越界 → 400
+	resp400a := postJSON(t, g, "/worker/instances/"+itoa(ins.ID)+"/progress", ReportProgressReq{WorkerAddress: "real:9000"})
+	if resp400a.Code != http.StatusBadRequest {
+		t.Fatalf("缺 progress 应 400, got %d", resp400a.Code)
+	}
+	bad := 101.0
+	resp400b := postJSON(t, g, "/worker/instances/"+itoa(ins.ID)+"/progress", ReportProgressReq{WorkerAddress: "real:9000", Progress: &bad})
+	if resp400b.Code != http.StatusBadRequest {
+		t.Fatalf("越界 progress 应 400, got %d", resp400b.Code)
+	}
+}
+
+func TestReportStatusWithProgress(t *testing.T) {
+	d, st, _ := newDeps(t)
+	d.Apps.Create("a", "p", 0)
+	ins := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusWaitingReceive, WorkerAddress: "w:9"}
+	_ = st.Instance.Create(ins)
+
+	g := gin.New()
+	Register(g.Group("/worker"), d)
+
+	p := 15.5
+	msg := "init"
+	resp := postJSON(t, g, "/worker/instances/"+itoa(ins.ID)+"/status", ReportStatusReq{
+		WorkerAddress: "w:9", Status: domain.StatusRunning, Progress: &p, ProgressMessage: &msg,
+	})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("带进度状态上报应 200, got %d", resp.Code)
+	}
+	got, _ := st.Instance.Get(ins.ID)
+	if got.Progress != 15.5 || got.ProgressMessage != "init" {
+		t.Fatalf("状态附带进度不符: %+v", got)
+	}
+
+	// success 不带 progress 自动置 100
+	resp2 := postJSON(t, g, "/worker/instances/"+itoa(ins.ID)+"/status", ReportStatusReq{
+		WorkerAddress: "w:9", Status: domain.StatusSuccess, Result: "ok",
+	})
+	if resp2.Code != http.StatusOK {
+		t.Fatalf("success 应 200, got %d", resp2.Code)
+	}
+	got, _ = st.Instance.Get(ins.ID)
+	if got.Progress != 100 {
+		t.Fatalf("success 应自动置 100, got %v", got.Progress)
+	}
+}
+
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
