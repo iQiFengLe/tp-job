@@ -29,3 +29,5 @@ server.out
 # IDE
 /.idea/
 /.vscode/
+/.worktrees/
+/.superpowers/
