@@ -29,6 +29,15 @@ func (s JobStore) Update(id int64, fields map[string]any) error {
 	return s.db.Model(&domain.Job{}).Where("id = ?", id).Updates(fields).Error
 }
 
+// UpdateInApp 带 app_id 归属守卫的更新(防跨应用越权修改)。
+func (s JobStore) UpdateInApp(appID, id int64, fields map[string]any) (int64, error) {
+	if len(fields) == 0 {
+		return 0, nil
+	}
+	res := s.db.Model(&domain.Job{}).Where("id = ? AND app_id = ?", id, appID).Updates(fields)
+	return res.RowsAffected, res.Error
+}
+
 func (s JobStore) Delete(appID, id int64) error {
 	return s.db.Where("id = ? AND app_id = ?", id, appID).Delete(&domain.Job{}).Error
 }
@@ -47,7 +56,7 @@ func (s JobStore) List(appID int64, page, size int) ([]domain.Job, int64, error)
 	if size < 1 {
 		size = 20
 	}
-	if err := q.Order("created_at DESC").Offset((page - 1) * size).Limit(size).Find(&jobs).Error; err != nil {
+	if err := q.Order("created_at DESC, id DESC").Offset((page - 1) * size).Limit(size).Find(&jobs).Error; err != nil {
 		return nil, 0, err
 	}
 	return jobs, total, nil

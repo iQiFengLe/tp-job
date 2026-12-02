@@ -97,6 +97,39 @@ func (s *Store) Delete(token string) {
 	s.mu.Unlock()
 }
 
+// DeleteByAppID 吊销指定 app 的全部会话(app 禁用/删除/管理员重置密码时调用)。
+func (s *Store) DeleteByAppID(appID int64) {
+	s.DeleteByAppIDExcept(appID, "")
+}
+
+// DeleteByAppIDExcept 吊销指定 app 除 keepToken 外的全部会话(app 自行改密时吊销其余会话)。
+func (s *Store) DeleteByAppIDExcept(appID int64, keepToken string) {
+	if appID <= 0 {
+		return
+	}
+	s.mu.Lock()
+	for tok, sess := range s.sess {
+		if sess.Role == RoleApp && sess.AppID == appID && tok != keepToken {
+			delete(s.sess, tok)
+		}
+	}
+	s.mu.Unlock()
+}
+
+// DeleteByUserIDExcept 吊销指定管理员除 keepToken 外的全部会话(管理员改密时吊销其余会话)。
+func (s *Store) DeleteByUserIDExcept(userID int64, keepToken string) {
+	if userID <= 0 {
+		return
+	}
+	s.mu.Lock()
+	for tok, sess := range s.sess {
+		if sess.Role == RoleAdmin && sess.UserID == userID && tok != keepToken {
+			delete(s.sess, tok)
+		}
+	}
+	s.mu.Unlock()
+}
+
 // Run 后台周期清理过期会话;随 ctx 取消退出。过期项即便不被 Get 命中也最终被回收。
 func (s *Store) Run(ctx context.Context) {
 	const interval = time.Minute

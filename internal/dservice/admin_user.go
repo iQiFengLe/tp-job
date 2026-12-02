@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
@@ -51,7 +52,14 @@ func (s *AdminUserService) SeedDefault() error {
 	if n > 0 {
 		return nil
 	}
-	return s.create(DefaultAdminUsername, DefaultAdminPassword)
+	if err := s.create(DefaultAdminUsername, DefaultAdminPassword); err != nil {
+		// 多实例并发首次启动时,另一实例可能刚抢先种入;若库中已有管理员则幂等视为成功。
+		if n2, cerr := s.st.AdminUser.Count(); cerr == nil && n2 > 0 {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // create 校验 + bcrypt 哈希 + 入库。仅 SeedDefault 内部用(不接受外部任意创建,账户管理范围
@@ -134,13 +142,13 @@ func (s *AdminUserService) ChangePassword(id int64, oldPassword, newPassword str
 	return s.st.AdminUser.Update(id, map[string]any{"password": string(hash)})
 }
 
-// validateUsername 用户名长度约束(与密码长度解耦:密码由 validatePassword 管)。
+// validateUsername 用户名长度约束(按字符数校验下限,按字节数守卫 varchar(64) 上限)。
 func validateUsername(name string) error {
-	if len(name) < adminUsernameMinLen {
+	if utf8.RuneCountInString(name) < adminUsernameMinLen {
 		return fmt.Errorf("用户名长度不能小于 %d", adminUsernameMinLen)
 	}
 	if len(name) > adminUsernameMaxLen {
-		return fmt.Errorf("用户名长度不能超过 %d", adminUsernameMaxLen)
+		return fmt.Errorf("用户名长度不能超过 %d 字节", adminUsernameMaxLen)
 	}
 	return nil
 }

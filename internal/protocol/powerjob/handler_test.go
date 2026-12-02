@@ -684,3 +684,24 @@ func TestReportProgressDBErrorReturnsAskFailed(t *testing.T) {
 		t.Fatal("DB 故障时 reportInstanceProgress 应返回 AskFailed, 不应静默成功")
 	}
 }
+
+func TestOpenApiCopyJobClearsFromID(t *testing.T) {
+	d, st := newOpenApiDeps(t)
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a", Status: 1})
+	src := &domain.Job{AppID: 1, Name: "orig", ExecuteType: "http", ScheduleKind: "api", Enabled: true}
+	if err := d.Jobs.Create(src); err != nil {
+		t.Fatal(err)
+	}
+	g := gin.New()
+	RegisterOpenApi(g.Group("/openApi"), d)
+	req := httptest.NewRequest("POST", "/openApi/copyJob?jobId="+strconv.FormatInt(src.ID, 10), nil)
+	req.Header.Set("X-POWERJOB-APP-ID", "1")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, req)
+
+	var resp ResultDTO
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if !resp.Success {
+		t.Fatalf("copyJob 应成功(清空 FromID 且兼容 X-POWERJOB-APP-ID): %+v", resp)
+	}
+}

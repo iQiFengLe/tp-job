@@ -66,7 +66,7 @@ type JobOptions struct {
 
 // ParseOptions 解析 Options JSON;空/非法兜底零值(不阻断重试)。
 func (j *Job) ParseOptions() JobOptions {
-	if strings.TrimSpace(j.Options) == "" {
+	if j == nil || strings.TrimSpace(j.Options) == "" {
 		return JobOptions{}
 	}
 	var o JobOptions

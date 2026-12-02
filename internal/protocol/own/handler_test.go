@@ -524,3 +524,25 @@ func TestGetInstanceInvalidByParamReturns400(t *testing.T) {
 		t.Fatalf("非法 by 参数应返 400, got %d body=%s", w.Code, w.Body.String())
 	}
 }
+
+func TestInstanceLogsHugeLimitNoPanicAndInvalidStatsHours(t *testing.T) {
+	d, st := newDeps(t)
+	req(t, "POST", "/api/apps", CreateAppReq{AppName: "a", Password: "p"}, d)
+	ins := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusRunning, TriggerTime: time.Now()}
+	_ = st.Instance.Create(ins)
+
+	// 极大 limit 触发的整数溢出 panic 回归
+	w := req(t, "GET", "/api/apps/1/instances/"+strconv.FormatInt(ins.ID, 10)+"/logs?offset=1&limit=9223372036854775807", nil, d)
+	if w.Code != http.StatusOK {
+		t.Fatalf("超大 limit 不应 panic, got %d body=%s", w.Code, w.Body.String())
+	}
+	// 非法 hours 应回退默认 24 而非 0(全表扫)
+	w2 := req(t, "GET", "/api/apps/1/instances/stats?hours=invalid", nil, d)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("stats 应 200, got %d", w2.Code)
+	}
+	wh := bodyData(t, w2)["data"].(map[string]any)["window_hours"].(float64)
+	if wh != 24 {
+		t.Fatalf("非法 hours 应回退 24, got %v", wh)
+	}
+}

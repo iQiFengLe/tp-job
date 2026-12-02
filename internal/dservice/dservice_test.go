@@ -590,3 +590,68 @@ func TestJobUpdateValidatesCallbackURLWithoutScheduleChange(t *testing.T) {
 		t.Fatalf("清空 callback_url 应允许: %v", err)
 	}
 }
+
+func TestAuditRegressionDserviceFixes(t *testing.T) {
+	st, sch, il := newSvc(t)
+	appSvc := NewAppService(st)
+	jobSvc := NewJobService(st, sch)
+	insSvc := NewInstanceService(st, sch, il, dispatch.NoopCallbackBuilder{})
+
+	app1, _ := appSvc.Create("app1", "pass1", 1)
+	app2, _ := appSvc.Create("app2", "pass2", 1)
+	// 重复 app_name 返回 ErrAppDuplicate
+	if _, err := appSvc.Create("app1", "pass1", 1); !errors.Is(err, ErrAppDuplicate) {
+		t.Fatalf("重复 app_name 应返 ErrAppDuplicate, got %v", err)
+	}
+
+	j := &domain.Job{AppID: app1.ID, Name: "j1", ScheduleKind: "api", RetryCount: 2, RetryIntervalSec: 1, Enabled: true}
+	if err := jobSvc.Create(j); err != nil {
+		t.Fatal(err)
+	}
+	// 跨 app 修改普通字段(callback_url)必须拒绝
+	if err := jobSvc.Update(app2.ID, j.ID, map[string]any{"callback_url": "https://evil.example/hook"}); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("跨 app 修改 job 应返 ErrJobNotFound, got %v", err)
+	}
+	gotJob, _ := jobSvc.Get(app1.ID, j.ID)
+	if gotJob.CallbackURL != "" {
+		t.Fatalf("跨 app 修改不应污染原 job, got %q", gotJob.CallbackURL)
+	}
+	// 非调度字段更新也不能绕过校验
+	if err := jobSvc.Update(app1.ID, j.ID, map[string]any{"name": ""}); !errors.Is(err, ErrJobValidate) {
+		t.Fatalf("空 name 应返 ErrJobValidate, got %v", err)
+	}
+	if err := jobSvc.Update(app1.ID, j.ID, map[string]any{"timeout_sec": -1}); !errors.Is(err, ErrJobValidate) {
+		t.Fatalf("负 timeout_sec 应返 ErrJobValidate, got %v", err)
+	}
+
+	// Stop/Cancel 不得覆盖已完成终态实例
+	doneIns := &domain.Instance{JobID: j.ID, AppID: app1.ID, Status: domain.StatusSuccess, Result: "ok", TriggerTime: time.Now()}
+	_ = st.Instance.Create(doneIns)
+	if err := insSvc.Stop(doneIns.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := insSvc.Cancel(doneIns.ID); err != nil {
+		t.Fatal(err)
+	}
+	afterStop, _ := insSvc.Get(doneIns.ID)
+	if afterStop.Status != domain.StatusSuccess || afterStop.Result != "ok" {
+		t.Fatalf("Stop/Cancel 不应覆盖已终态实例, got status=%s result=%q", afterStop.Status, afterStop.Result)
+	}
+
+	// Worker 回报 failed 应自动安排重试(写 next_retry_time)
+	runIns := &domain.Instance{JobID: j.ID, AppID: app1.ID, Status: domain.StatusRunning, TriggerTime: time.Now()}
+	_ = st.Instance.Create(runIns)
+	if err := insSvc.ReportStatus(runIns.ID, domain.StatusFailed, "worker boom"); err != nil {
+		t.Fatal(err)
+	}
+	afterFail, _ := insSvc.Get(runIns.ID)
+	if afterFail.NextRetryTime == nil {
+		t.Fatal("worker 回报 failed 且有 RetryCount 余力时应设置 next_retry_time")
+	}
+
+	// 已存在 retry 子实例时 Retry 应拒绝重复排队
+	_ = st.Instance.Create(&domain.Instance{JobID: j.ID, AppID: app1.ID, Status: domain.StatusQueued, RetryIndex: 1, RootInstanceID: runIns.ID, TriggerTime: time.Now()})
+	if err := insSvc.Retry(runIns.ID); !errors.Is(err, ErrInstanceNotRetryable) {
+		t.Fatalf("已存在 retry 子实例时 Retry 应返 ErrInstanceNotRetryable, got %v", err)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -201,6 +202,7 @@ type RunJobReq struct {
 
 // JobInfoQuery 对齐 tech.powerjob.common.request.query.JobInfoQuery(实现其常用子集)。
 type JobInfoQuery struct {
+	AppID       *int64  `json:"appId,omitempty"`
 	IDEq        *int64  `json:"idEq,omitempty"`
 	JobNameEq   *string `json:"jobNameEq,omitempty"`
 	JobNameLike *string `json:"jobNameLike,omitempty"`
@@ -209,6 +211,7 @@ type JobInfoQuery struct {
 
 // InstancePageQuery 对齐 InstancePageQuery(+PowerPageQuery 的 index/pageSize,扩展 rootInstanceIdEq / latestOnly)。
 type InstancePageQuery struct {
+	AppID            *int64 `json:"appId,omitempty"`
 	Index            int    `json:"index,omitempty"`
 	PageSize         int    `json:"pageSize,omitempty"`
 	InstanceIDEq     *int64 `json:"instanceIdEq,omitempty"`
@@ -387,13 +390,17 @@ func (d OpenApiDeps) assertApp(c *gin.Context) {
 		c.JSON(http.StatusOK, ResultFail("app("+appName+")未注册"))
 		return
 	}
+	if app.Status != 1 {
+		c.JSON(http.StatusOK, ResultFail("app("+appName+")已禁用"))
+		return
+	}
 	c.JSON(http.StatusOK, ResultOK(app.ID))
 }
 
 // ===== Job =====
 
 func (d OpenApiDeps) fetchJob(c *gin.Context) {
-	job, err := d.jobBelongToApp(formInt64(c, "jobId"), formInt64(c, "appId"))
+	job, err := d.jobBelongToApp(formInt64(c, "jobId"), appIDFrom(c, nil))
 	if err != nil {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
 		return
@@ -402,7 +409,7 @@ func (d OpenApiDeps) fetchJob(c *gin.Context) {
 }
 
 func (d OpenApiDeps) fetchAllJob(c *gin.Context) {
-	appID := formInt64(c, "appId")
+	appID := appIDFrom(c, nil)
 	if appID <= 0 {
 		c.JSON(http.StatusOK, ResultFail("appId 非法"))
 		return
@@ -421,9 +428,12 @@ func (d OpenApiDeps) fetchAllJob(c *gin.Context) {
 
 func (d OpenApiDeps) queryJob(c *gin.Context) {
 	var q JobInfoQuery
-	_ = c.ShouldBindJSON(&q)
+	if err := c.ShouldBindJSON(&q); err != nil && !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusOK, ResultFail("参数解析失败: "+err.Error()))
+		return
+	}
 	db := d.Store.DB.Model(&domain.Job{})
-	if appID := appIDFrom(c, nil); appID > 0 { // 尽力而为:客户端带 appId 才过滤(对齐 queryInstance)
+	if appID := appIDFrom(c, q.AppID); appID > 0 { // 尽力而为:客户端带 appId(JSON/Header/form)才过滤
 		db = db.Where("app_id = ?", appID)
 	}
 	if q.IDEq != nil {
@@ -560,7 +570,7 @@ func (d OpenApiDeps) saveJob(c *gin.Context) {
 }
 
 func (d OpenApiDeps) copyJob(c *gin.Context) {
-	src, err := d.jobBelongToApp(formInt64(c, "jobId"), formInt64(c, "appId"))
+	src, err := d.jobBelongToApp(formInt64(c, "jobId"), appIDFrom(c, nil))
 	if err != nil {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
 		return
@@ -569,6 +579,10 @@ func (d OpenApiDeps) copyJob(c *gin.Context) {
 	cp.ID = 0
 	cp.Name = src.Name + "-copy"
 	cp.NextRunTime = nil
+	cp.FromID = ""
+	cp.FromType = ""
+	cp.CreatedAt = time.Time{}
+	cp.UpdatedAt = time.Time{}
 	if err := d.Jobs.Create(&cp); err != nil {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
 		return
@@ -577,7 +591,7 @@ func (d OpenApiDeps) copyJob(c *gin.Context) {
 }
 
 func (d OpenApiDeps) exportJob(c *gin.Context) {
-	job, err := d.jobBelongToApp(formInt64(c, "jobId"), formInt64(c, "appId"))
+	job, err := d.jobBelongToApp(formInt64(c, "jobId"), appIDFrom(c, nil))
 	if err != nil {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
 		return
@@ -609,7 +623,7 @@ func (d OpenApiDeps) exportJob(c *gin.Context) {
 }
 
 func (d OpenApiDeps) deleteJob(c *gin.Context) {
-	appID := formInt64(c, "appId")
+	appID := appIDFrom(c, nil)
 	jobID := formInt64(c, "jobId")
 	if _, err := d.jobBelongToApp(jobID, appID); err != nil {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
@@ -623,7 +637,7 @@ func (d OpenApiDeps) deleteJob(c *gin.Context) {
 }
 
 func (d OpenApiDeps) setJobEnabled(c *gin.Context, enabled bool) {
-	appID := formInt64(c, "appId")
+	appID := appIDFrom(c, nil)
 	jobID := formInt64(c, "jobId")
 	if _, err := d.jobBelongToApp(jobID, appID); err != nil {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
@@ -734,7 +748,7 @@ func (d OpenApiDeps) runJob(c *gin.Context) {
 		c.JSON(http.StatusOK, ResultFail("参数解析失败: "+err.Error()))
 		return
 	}
-	appID := formInt64(c, "appId")
+	appID := appIDFrom(c, nil)
 	jobID := formInt64(c, "jobId")
 	if appID <= 0 || jobID <= 0 {
 		c.JSON(http.StatusOK, ResultFail("appId / jobId 非法"))
@@ -745,7 +759,7 @@ func (d OpenApiDeps) runJob(c *gin.Context) {
 		delayMS = formInt64(c, "delay")
 	}
 	var topHeaders map[string]string
-	if rawHdrs := strings.TrimSpace(c.PostForm("callbackHeaders")); rawHdrs != "" {
+	if rawHdrs := strings.TrimSpace(formString(c, "callbackHeaders")); rawHdrs != "" {
 		parsed, err := domain.UnmarshalStrictHeaders([]byte(rawHdrs))
 		if err != nil {
 			c.JSON(http.StatusOK, ResultFail("callbackHeaders 解析失败: "+err.Error()))
@@ -753,7 +767,7 @@ func (d OpenApiDeps) runJob(c *gin.Context) {
 		}
 		topHeaders = parsed
 	}
-	instanceParams := c.PostForm("instanceParams")
+	instanceParams := formString(c, "instanceParams")
 	priority := priorityFromInstanceParams(instanceParams)
 	cleanedParams, mergedHeaders, err := extractAndMergeCallbackHeaders(instanceParams, topHeaders)
 	if err != nil {
@@ -931,13 +945,23 @@ func (d OpenApiDeps) setInstancePriority(c *gin.Context) {
 
 func (d OpenApiDeps) queryInstance(c *gin.Context) {
 	var q InstancePageQuery
-	_ = c.ShouldBindJSON(&q)
+	if err := c.ShouldBindJSON(&q); err != nil && !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusOK, ResultFail("参数解析失败: "+err.Error()))
+		return
+	}
 	if q.PageSize <= 0 {
 		q.PageSize = 10
+	}
+	if q.PageSize > 500 {
+		q.PageSize = 500
 	}
 	if q.Index < 0 {
 		q.Index = 0
 	}
+	if q.Index > 100000 {
+		q.Index = 100000
+	}
+	appID := appIDFrom(c, q.AppID)
 	// 单实例精确查走 Get
 	if q.InstanceIDEq != nil {
 		ins, err := d.Instances.Get(*q.InstanceIDEq)
@@ -945,7 +969,7 @@ func (d OpenApiDeps) queryInstance(c *gin.Context) {
 			c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
 			return
 		}
-		if appID := appIDFrom(c, nil); appID > 0 && ins.AppID != appID {
+		if appID > 0 && ins.AppID != appID {
 			c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
 			return
 		}
@@ -956,8 +980,8 @@ func (d OpenApiDeps) queryInstance(c *gin.Context) {
 		c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, TotalItems: 1, TotalPages: 1, Data: []InstanceInfoDTO{instanceToDTO(ins, jobParams)}}))
 		return
 	}
-	// 按 rootInstanceId 查询: <=0 直接返回空集合(避免 f.RootID<=0 被 List 忽略而返回全表实例)
-	if q.RootInstanceIDEq != nil && *q.RootInstanceIDEq <= 0 {
+	// 按 rootInstanceId / jobId 查询: <=0 直接返回空集合(避免 f.RootID/f.JobID<=0 被 List 忽略而返回全表实例)
+	if (q.RootInstanceIDEq != nil && *q.RootInstanceIDEq <= 0) || (q.JobIDEq != nil && *q.JobIDEq <= 0) {
 		c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
 		return
 	}
@@ -968,7 +992,7 @@ func (d OpenApiDeps) queryInstance(c *gin.Context) {
 			c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
 			return
 		}
-		if appID := appIDFrom(c, nil); appID > 0 && ins.AppID != appID {
+		if appID > 0 && ins.AppID != appID {
 			c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
 			return
 		}
@@ -1004,16 +1028,20 @@ func (d OpenApiDeps) queryInstance(c *gin.Context) {
 	if q.RootInstanceIDEq != nil {
 		f.RootID = *q.RootInstanceIDEq
 	}
-	if appID := appIDFrom(c, nil); appID > 0 {
+	if appID > 0 {
 		f.AppID = appID
 	}
 	if len(q.StatusIn) > 0 {
-		// PowerJob statusIn 是列表(status IN […]),逐个翻译——原实现只取 [0] 会静默丢失多状态查询。
+		// PowerJob statusIn 是列表(status IN […]),逐个翻译;若传入的码全非法则直接返回空集合(避免退化为全表查)。
 		statuses := make([]string, 0, len(q.StatusIn))
 		for _, ws := range q.StatusIn {
 			if ds, ok := WireToDomain(ws); ok {
 				statuses = append(statuses, ds)
 			}
+		}
+		if len(statuses) == 0 {
+			c.JSON(http.StatusOK, ResultOK(PageResult{Index: q.Index, PageSize: q.PageSize, Data: []InstanceInfoDTO{}}))
+			return
 		}
 		f.StatusIn = statuses
 	}

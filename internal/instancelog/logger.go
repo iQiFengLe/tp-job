@@ -10,8 +10,11 @@
 package instancelog
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"hash/fnv"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,18 +36,21 @@ type LogQuery struct {
 	Limit  int // 最多返回行数;<=0 表示不限
 }
 
+const lockShards = 256
+
 // Logger 实例日志器。
 type Logger struct {
 	baseDir   string        // .../instances
 	retention time.Duration // >0 时 Sweep 据此删旧文件
 
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex // per-file lock
+	// 固定分片锁:替代无限增长的 path->*sync.Mutex map(retention=-1 时永不泄漏),
+	// 同时让 Append 与 Sweep 共享同一把锁消除删写竞态。
+	locks [lockShards]sync.Mutex
 }
 
 // New 创建 Logger。baseDir 通常为 cfg.Log.Dir;retention<=0 表示不自动清理。
 func New(baseDir string, retention time.Duration) *Logger {
-	return &Logger{baseDir: filepath.Join(baseDir, "instances"), retention: retention, locks: make(map[string]*sync.Mutex)}
+	return &Logger{baseDir: filepath.Join(baseDir, "instances"), retention: retention}
 }
 
 func (l *Logger) path(appID, instanceID, rootID int64) string {
@@ -52,14 +58,15 @@ func (l *Logger) path(appID, instanceID, rootID int64) string {
 }
 
 func (l *Logger) fileLock(path string) *sync.Mutex {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if m, ok := l.locks[path]; ok {
-		return m
-	}
-	m := &sync.Mutex{}
-	l.locks[path] = m
-	return m
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(path))
+	return &l.locks[h.Sum32()%lockShards]
+}
+
+var newlineReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
+func sanitizeLogField(s string) string {
+	return newlineReplacer.Replace(s)
 }
 
 // Append 追加一条事件到实例日志文件。
@@ -68,7 +75,10 @@ func (l *Logger) Append(appID, instanceID, rootID int64, e LogEntry) {
 		e.Time = time.Now()
 	}
 	line := fmt.Sprintf("[%s] [%s] (%s) %s\n",
-		e.Time.Format(time.RFC3339Nano), strings.ToLower(e.Level), strings.ToUpper(e.Kind), e.Message)
+		e.Time.Format(time.RFC3339Nano),
+		strings.ToLower(sanitizeLogField(e.Level)),
+		strings.ToUpper(sanitizeLogField(e.Kind)),
+		sanitizeLogField(e.Message))
 	path := l.path(appID, instanceID, rootID)
 	mu := l.fileLock(path)
 	mu.Lock()
@@ -84,16 +94,49 @@ func (l *Logger) Append(appID, instanceID, rootID int64, e LogEntry) {
 	_, _ = f.WriteString(line)
 }
 
-// Read 读取某实例日志文件(按行,带 offset/limit 分页)。文件不存在返回空。
+// Read 流式读取某实例日志文件(按行,带 offset/limit 分页),避免整文件 os.ReadFile 导致 OOM。文件不存在返回空。
 func (l *Logger) Read(appID, instanceID, rootID int64, q LogQuery) ([]string, int, error) {
-	data, err := os.ReadFile(l.path(appID, instanceID, rootID))
+	f, err := os.Open(l.path(appID, instanceID, rootID))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, 0, nil
 		}
 		return nil, 0, err
 	}
-	return paginate(splitLines(data), q)
+	defer f.Close()
+
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	var out []string
+	if q.Limit > 0 {
+		capHint := q.Limit
+		if capHint > 1024 {
+			capHint = 1024
+		}
+		out = make([]string, 0, capHint)
+	}
+	r := bufio.NewReaderSize(f, 64*1024)
+	total := 0
+	for {
+		line, rerr := r.ReadString('\n')
+		if rerr != nil && rerr != io.EOF {
+			return nil, 0, rerr
+		}
+		if rerr == io.EOF && line == "" {
+			break
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if total >= offset && (q.Limit <= 0 || len(out) < q.Limit) {
+			out = append(out, line)
+		}
+		total++
+		if rerr == io.EOF {
+			break
+		}
+	}
+	return out, total, nil
 }
 
 // Sweep 删除 mtime 早于 retention 的实例日志,返回清理数。retention<=0 时 noop。
@@ -112,13 +155,14 @@ func (l *Logger) Sweep(now time.Time) int {
 			return nil
 		}
 		if info.ModTime().Before(cutoff) {
-			if os.Remove(path) == nil {
-				removed++
-				// 同步回收 per-file 锁条目,避免 locks map 长期增长
-				l.mu.Lock()
-				delete(l.locks, path)
-				l.mu.Unlock()
+			mu := l.fileLock(path)
+			mu.Lock()
+			if fi, serr := os.Stat(path); serr == nil && fi.ModTime().Before(cutoff) {
+				if os.Remove(path) == nil {
+					removed++
+				}
 			}
+			mu.Unlock()
 		}
 		return nil
 	})
@@ -161,7 +205,7 @@ func paginate(lines []string, q LogQuery) ([]string, int, error) {
 		offset = total
 	}
 	end := total
-	if q.Limit > 0 && offset+q.Limit < end {
+	if q.Limit > 0 && q.Limit < end-offset {
 		end = offset + q.Limit
 	}
 	return lines[offset:end], total, nil

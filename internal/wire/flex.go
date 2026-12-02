@@ -7,6 +7,7 @@
 package wire
 
 import (
+	"math"
 	"strconv"
 	"strings"
 )
@@ -16,18 +17,22 @@ import (
 // 底层是 int64,可直接 int64(f) 转换用于查 DB / map key。
 type FlexInt64 int64
 
-// UnmarshalJSON 兼容 5 / "5" / "" / null 四种写法,均解析为零值或对应数值。
+// UnmarshalJSON 兼容 5 / "5" / " 5 " / 5.0 / 1e2 / "" / null 写法,均解析为零值或对应数值。
 func (f *FlexInt64) UnmarshalJSON(data []byte) error {
-	s := strings.Trim(string(data), `"`)
+	s := strings.TrimSpace(strings.Trim(strings.TrimSpace(string(data)), `"`))
 	if s == "" || s == "null" {
 		*f = 0
 		return nil
 	}
-	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		*f = 0
+	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+		*f = FlexInt64(v)
 		return nil
 	}
-	*f = FlexInt64(v)
+	if fv, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) &&
+		math.Trunc(fv) == fv && fv >= math.MinInt64 && fv <= math.MaxInt64 {
+		*f = FlexInt64(int64(fv))
+		return nil
+	}
+	*f = 0
 	return nil
 }

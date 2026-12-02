@@ -163,31 +163,53 @@ func (d Deps) updateApp(c *gin.Context) {
 		return
 	}
 	appID := paramInt64(c, "appId")
-	// app 角色改密码须验旧密码(对齐管理员 changePassword,防 token 泄露后被重置长期持有);
-	// admin 改任意 app 不校验(特权)。仅当本次要改密码(req.Password 非空)时校验。
-	if sess, ok := auth.SessionFrom(c); ok && !sess.IsAdmin() && req.Password != nil && *req.Password != "" {
-		old := ""
-		if req.OldPassword != nil {
-			old = *req.OldPassword
-		}
-		if err := d.Apps.VerifyOldPassword(appID, old); err != nil {
-			fail(c, http.StatusBadRequest, "旧密码校验失败")
+	sess, hasSess := auth.SessionFrom(c)
+	// app 角色禁止自行修改 status(防被管理员禁用后趁旧 token 未过期自我重新启用),
+	// 且改密码须验旧密码(对齐管理员 changePassword,防 token 泄露后被重置长期持有)。
+	if hasSess && !sess.IsAdmin() {
+		if req.Status != nil {
+			fail(c, http.StatusForbidden, "仅管理员可修改应用状态")
 			return
+		}
+		if req.Password != nil && *req.Password != "" {
+			old := ""
+			if req.OldPassword != nil {
+				old = *req.OldPassword
+			}
+			if err := d.Apps.VerifyOldPassword(appID, old); err != nil {
+				fail(c, http.StatusBadRequest, "旧密码校验失败")
+				return
+			}
 		}
 	}
 	if err := d.Apps.Update(appID, req.AppName, req.Password, req.Status); err != nil {
 		fail(c, badStatus(err), err.Error())
 		return
 	}
+	if d.Auth != nil {
+		if req.Status != nil && *req.Status == 0 {
+			d.Auth.DeleteByAppID(appID)
+		} else if req.Password != nil && *req.Password != "" {
+			if hasSess && !sess.IsAdmin() {
+				d.Auth.DeleteByAppIDExcept(appID, sess.Token)
+			} else {
+				d.Auth.DeleteByAppID(appID)
+			}
+		}
+	}
 	ok(c, gin.H{"id": appID})
 }
 
 func (d Deps) deleteApp(c *gin.Context) {
-	if err := d.Apps.Delete(paramInt64(c, "appId")); err != nil {
+	appID := paramInt64(c, "appId")
+	if err := d.Apps.Delete(appID); err != nil {
 		fail(c, badStatus(err), err.Error())
 		return
 	}
-	ok(c, gin.H{"id": paramInt64(c, "appId")})
+	if d.Auth != nil {
+		d.Auth.DeleteByAppID(appID)
+	}
+	ok(c, gin.H{"id": appID})
 }
 
 // ===== Job =====
@@ -199,6 +221,16 @@ func (d Deps) createJob(c *gin.Context) {
 		return
 	}
 	appID := paramInt64(c, "appId")
+	if appID <= 0 {
+		fail(c, http.StatusBadRequest, "appId 非法")
+		return
+	}
+	if d.Apps != nil {
+		if _, err := d.Apps.Get(appID); err != nil {
+			fail(c, notFoundStatus(err), err.Error())
+			return
+		}
+	}
 	job, err := CreateJobReqToJob(appID, req)
 	if err != nil {
 		fail(c, http.StatusBadRequest, err.Error())
@@ -299,6 +331,17 @@ func (d Deps) importPowerJob(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
+	appID := paramInt64(c, "appId")
+	if appID <= 0 {
+		fail(c, http.StatusBadRequest, "appId 非法")
+		return
+	}
+	if d.Apps != nil {
+		if _, err := d.Apps.Get(appID); err != nil {
+			fail(c, notFoundStatus(err), err.Error())
+			return
+		}
+	}
 	if d.PowerJobClient == nil {
 		fail(c, http.StatusServiceUnavailable, "PowerJob 同步客户端未装配")
 		return
@@ -310,7 +353,7 @@ func (d Deps) importPowerJob(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "拉取 PowerJob 任务失败: "+err.Error())
 		return
 	}
-	ok(c, d.importJobs(paramInt64(c, "appId"), fingerprint(req.ServerAddress), pjs, req.DryRun))
+	ok(c, d.importJobs(appID, fingerprint(req.ServerAddress), pjs, req.DryRun))
 }
 
 // ===== Instance =====
@@ -362,8 +405,8 @@ func (d Deps) listInstances(c *gin.Context) {
 // (后端 GROUP BY,替代前端"拉最近一批实例自行聚合"——超批大小即不准)。
 // hours=0 全量;非法/超上限(8760=1 年)回退默认 24。归属由 AppScope 中间件兜 :appId,同 listInstances。
 func (d Deps) instanceStats(c *gin.Context) {
-	hours, _ := strconv.Atoi(c.DefaultQuery("hours", "24"))
-	if hours < 0 || hours > 8760 {
+	hours, err := strconv.Atoi(c.DefaultQuery("hours", "24"))
+	if err != nil || hours < 0 || hours > 8760 {
 		hours = 24
 	}
 	var since time.Time
@@ -405,8 +448,17 @@ func (d Deps) getInstance(c *gin.Context) {
 }
 
 func (d Deps) instanceLogs(c *gin.Context) {
-	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "500"))
+	offset, err := strconv.Atoi(c.DefaultQuery("offset", "0"))
+	if err != nil || offset < 0 {
+		offset = 0
+	}
+	limit, err := strconv.Atoi(c.DefaultQuery("limit", "500"))
+	if err != nil || limit <= 0 {
+		limit = 500
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
 	lines, total, err := d.Instances.LogsInApp(paramInt64(c, "appId"), paramInt64(c, "iid"), dservice.LogQuery{
 		Offset: offset, Limit: limit,
 	})
@@ -517,14 +569,17 @@ func parsePage(c *gin.Context) (int, int) {
 	return page, size
 }
 
-// badStatus 把 service 校验/状态错误映射到 400/409,其余 500。
+// badStatus 把 service 校验/状态错误映射到 400/404/409,其余 500。
 func badStatus(err error) int {
 	switch {
 	case isSentinel(err, dservice.ErrAppValidate), isSentinel(err, dservice.ErrJobValidate),
 		isSentinel(err, dservice.ErrInstanceValidate), isSentinel(err, dservice.ErrInstanceNotRetryable),
 		isSentinel(err, dservice.ErrInstanceNotQueued):
 		return http.StatusBadRequest
-	case isSentinel(err, dservice.ErrAppInUse):
+	case isSentinel(err, dservice.ErrAppNotFound), isSentinel(err, dservice.ErrJobNotFound),
+		isSentinel(err, dservice.ErrInstanceNotFound):
+		return http.StatusNotFound
+	case isSentinel(err, dservice.ErrAppInUse), isSentinel(err, dservice.ErrAppDuplicate):
 		return http.StatusConflict
 	}
 	return http.StatusInternalServerError

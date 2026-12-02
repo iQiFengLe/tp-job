@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -40,9 +41,21 @@ func (d Deps) heartbeat(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "appName / workerAddress 不能为空")
 		return
 	}
+	if !workerreg.ValidateAddress(req.WorkerAddress) {
+		fail(c, http.StatusBadRequest, "workerAddress 格式非法(应为 host:port)")
+		return
+	}
 	app, err := d.Apps.GetByName(req.AppName)
 	if err != nil {
-		fail(c, http.StatusNotFound, "app("+req.AppName+")未注册")
+		if errors.Is(err, dservice.ErrAppNotFound) {
+			fail(c, http.StatusNotFound, "app("+req.AppName+")未注册")
+			return
+		}
+		fail(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if app.Status != 1 {
+		fail(c, http.StatusForbidden, "app("+req.AppName+")已禁用")
 		return
 	}
 	proto := req.Protocol
@@ -74,7 +87,11 @@ func (d Deps) reportStatus(c *gin.Context) {
 	// (iid 自增可枚举;/worker/* 无鉴权,根本防护靠网络隔离,此处为纵深防御)。
 	ins, err := d.Instances.Get(iid)
 	if err != nil {
-		fail(c, http.StatusNotFound, err.Error())
+		if errors.Is(err, dservice.ErrInstanceNotFound) {
+			fail(c, http.StatusNotFound, err.Error())
+			return
+		}
+		fail(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if ins.WorkerAddress == "" || req.WorkerAddress != ins.WorkerAddress {
@@ -82,7 +99,11 @@ func (d Deps) reportStatus(c *gin.Context) {
 		return
 	}
 	if err := d.Instances.ReportStatusWithProgress(iid, req.Status, req.Result, req.Progress, req.ProgressMessage); err != nil {
-		fail(c, http.StatusBadRequest, err.Error())
+		if errors.Is(err, dservice.ErrInstanceValidate) {
+			fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		fail(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 	ok(c, gin.H{"ok": true})
@@ -98,7 +119,11 @@ func (d Deps) reportProgress(c *gin.Context) {
 	}
 	ins, err := d.Instances.Get(iid)
 	if err != nil {
-		fail(c, http.StatusNotFound, err.Error())
+		if errors.Is(err, dservice.ErrInstanceNotFound) {
+			fail(c, http.StatusNotFound, err.Error())
+			return
+		}
+		fail(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if ins.WorkerAddress == "" || req.WorkerAddress != ins.WorkerAddress {
@@ -115,7 +140,11 @@ func (d Deps) reportProgress(c *gin.Context) {
 		Result:          req.Result,
 		NotifyCallback:  req.NotifyCallback,
 	}); err != nil {
-		fail(c, http.StatusBadRequest, err.Error())
+		if errors.Is(err, dservice.ErrInstanceValidate) {
+			fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		fail(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 	ok(c, gin.H{"ok": true})
@@ -125,12 +154,12 @@ func (d Deps) reportLog(c *gin.Context) {
 	iid := paramInt64(c, "iid")
 	var req ReportLogReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		fail(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		c.Status(http.StatusOK) // 对齐 PowerJob:日志上报始终 200,避免 worker 反压
 		return
 	}
 	ins, err := d.Instances.Get(iid)
 	if err != nil {
-		fail(c, http.StatusNotFound, err.Error())
+		c.Status(http.StatusOK)
 		return
 	}
 	level := req.Level

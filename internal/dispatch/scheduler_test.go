@@ -42,6 +42,21 @@ func newTestStore(t *testing.T) *repository.Store {
 
 func discardLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
+func startLoop(t *testing.T, sch *Scheduler, fn func(context.Context)) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		sch.Wait()
+	})
+}
+
 func waitFor(t *testing.T, timeout time.Duration, fn func() bool, msg string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -86,9 +101,7 @@ func TestSchedulerDispatchesToWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.Run(ctx)
+	startLoop(t, sch, sch.Run)
 
 	// 等实例出现并为 waiting_receive
 	var insID int64
@@ -135,9 +148,7 @@ func TestSchedulerCronSerial(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.Run(ctx)
+	startLoop(t, sch, sch.Run)
 
 	// 跑多个 tick,期间实例始终在飞(worker 不回报),应只产生 1 个实例
 	time.Sleep(350 * time.Millisecond)
@@ -169,9 +180,7 @@ func TestSchedulerNoWorkerFailsInstance(t *testing.T) {
 		ScheduleKind: "cron", ScheduleExpr: "*/1 * * * *", NextRunTime: &now, Enabled: true}
 	_ = st.Job.Create(job)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.Run(ctx)
+	startLoop(t, sch, sch.Run)
 
 	waitFor(t, 2*time.Second, func() bool {
 		var failed []domain.Instance
@@ -194,9 +203,7 @@ func TestReaperWorkerGone(t *testing.T) {
 	ins := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusWaitingReceive, WorkerAddress: "9.9.9.9:9"}
 	_ = st.Instance.Create(ins)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.RunInstanceReaper(ctx, reg)
+	startLoop(t, sch, func(ctx context.Context) { sch.RunInstanceReaper(ctx, reg) })
 
 	waitFor(t, 2*time.Second, func() bool {
 		got, err := st.Instance.Get(ins.ID)
@@ -225,9 +232,7 @@ func TestRetryPump(t *testing.T) {
 	_ = st.Instance.Create(orig)
 	_ = st.Instance.SetNextRetryTime(orig.ID, time.Now().Add(-time.Second))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.RunRetryPump(ctx)
+	startLoop(t, sch, sch.RunRetryPump)
 
 	waitFor(t, 3*time.Second, func() bool {
 		var retry []domain.Instance
@@ -278,9 +283,7 @@ func TestRecoverQueued(t *testing.T) {
 	}
 
 	// 启动手动派发器,恢复的实例应都被派发为 waiting_receive
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.RunManualDispatcher(ctx)
+	startLoop(t, sch, sch.RunManualDispatcher)
 
 	waitFor(t, 3*time.Second, func() bool {
 		list, _ := st.Instance.ListGeneralizedActive(time.Time{}, 0)
@@ -401,9 +404,7 @@ func TestRetryDispatchFailContinues(t *testing.T) {
 	_ = st.Instance.Create(orig)
 	_ = st.Instance.SetNextRetryTime(orig.ID, time.Now().Add(-time.Second))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.RunRetryPump(ctx)
+	startLoop(t, sch, sch.RunRetryPump)
 
 	// 应推进到 retry_index=2(证明 index=1 派发失败后仍被重试;未修复时停在 1)
 	waitFor(t, 8*time.Second, func() bool {
@@ -440,9 +441,7 @@ func TestRecoverQueuedAllTypes(t *testing.T) {
 		t.Fatalf("应恢复 2 个(auto+retry) queued 实例, got %d", n)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.RunManualDispatcher(ctx)
+	startLoop(t, sch, sch.RunManualDispatcher)
 	waitFor(t, 3*time.Second, func() bool {
 		list, _ := st.Instance.ListGeneralizedActive(time.Time{}, 0)
 		return len(list) == 2
@@ -501,9 +500,7 @@ func TestCancelDelayedNotDispatched(t *testing.T) {
 	_ = st.Job.Create(&domain.Job{ID: 1, AppID: 1, Name: "j", ExecuteType: "http", MaxConcurrency: 1})
 	job, _ := st.Job.Get(1, 1)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.RunManualDispatcher(ctx)
+	startLoop(t, sch, sch.RunManualDispatcher)
 
 	// delay=200ms 入队;立即 cancel → 到点 runManualHeld 应查 DB 见终态、不派发
 	id, err := sch.SubmitManualDelayed(job, 0, "", 200*time.Millisecond, "test")
@@ -538,9 +535,7 @@ func TestSchedulerWindowStartFuture(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.Run(ctx)
+	startLoop(t, sch, sch.Run)
 
 	// 游标应被推进到 start_time(离开 now),且全程不创建实例
 	waitFor(t, 3*time.Second, func() bool {
@@ -568,9 +563,7 @@ func TestSchedulerWindowEndPast(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.Run(ctx)
+	startLoop(t, sch, sch.Run)
 
 	waitFor(t, 3*time.Second, func() bool {
 		j, err := st.Job.Get(1, job.ID)
@@ -667,9 +660,7 @@ func TestDispatchNoWorkerRequeues(t *testing.T) {
 		t.Fatalf("SubmitManualDelayed 失败: id=%d err=%v", id, err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.RunManualDispatcher(ctx)
+	startLoop(t, sch, sch.RunManualDispatcher)
 
 	// 无在线 worker:实例必须保持 queued,不被 failed(修复前此处即 failed)
 	waitFor(t, 2*time.Second, func() bool {
@@ -947,9 +938,7 @@ func TestRepushTerminalDoesNotLeakSlot(t *testing.T) {
 	_ = st.Job.Create(&domain.Job{ID: 1, AppID: 1, Name: "j", ExecuteType: "http", MaxConcurrency: 1})
 	job, _ := st.Job.Get(1, 1)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sch.RunManualDispatcher(ctx)
+	startLoop(t, sch, sch.RunManualDispatcher)
 
 	// A 立即入队 → 派发后 waiting_receive,占住唯一槽。
 	idA, err := sch.SubmitManualDelayed(job, 0, "", 0, "test")
@@ -1122,4 +1111,40 @@ func TestSubmitManualWithOptionsAndRetryInheritsCallbackHeaders(t *testing.T) {
 	if strings.Contains(body, "secret-tok") || strings.Contains(body, "callbackHeaders") {
 		t.Fatalf("派发给 worker 的请求体不应泄露回调头: %s", body)
 	}
+}
+
+// 全局队头阻塞回归:Job A(MaxConcurrency=1)满载排队时,不得饿死同优先级/低优先级的其他 Job B。
+func TestManualDispatcherNoHeadOfLineBlocking(t *testing.T) {
+	st := newTestStore(t)
+	mw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
+	defer mw.Close()
+
+	reg := workerreg.New(time.Minute, nil)
+	reg.Heartbeat(workerreg.WorkerInfo{
+		AppID: 1, WorkerAddress: mw.Listener.Addr().String(),
+		Metrics: domain.SystemMetrics{Score: 1}, Protocol: workerreg.ProtocolHTTP, AcceptNotTagJob: true,
+	})
+	il := instancelog.New(t.TempDir(), 0)
+	sch := NewScheduler(st, New(reg, time.Second), il, 50*time.Millisecond, discardLog(), NoopCallbackBuilder{})
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
+	jobA := &domain.Job{AppID: 1, Name: "A", ExecuteType: "http", MaxConcurrency: 1}
+	jobB := &domain.Job{AppID: 1, Name: "B", ExecuteType: "http", MaxConcurrency: 1}
+	_ = st.Job.Create(jobA)
+	_ = st.Job.Create(jobB)
+
+	startLoop(t, sch, sch.RunManualDispatcher)
+
+	// A1 占住 Job A 唯一槽;A2(更高优先级)在队列头部等 A 的槽
+	a1, _ := sch.SubmitManualDelayed(jobA, 10, "", 0, "test")
+	waitFor(t, 2*time.Second, func() bool {
+		ins, err := st.Instance.Get(a1)
+		return err == nil && ins.Status == domain.StatusWaitingReceive
+	}, "A1 应派发")
+	_, _ = sch.SubmitManualDelayed(jobA, 10, "", 0, "test")
+	// B1 优先级低于 A2,但不受 Job A 阻塞,应立即派发
+	b1, _ := sch.SubmitManualDelayed(jobB, 0, "", 0, "test")
+	waitFor(t, 2*time.Second, func() bool {
+		ins, err := st.Instance.Get(b1)
+		return err == nil && ins.Status == domain.StatusWaitingReceive
+	}, "Job B 不应被满载的 Job A 队头阻塞")
 }

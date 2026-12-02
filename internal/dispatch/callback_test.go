@@ -141,35 +141,59 @@ WHEN NEW.state = 'sent' BEGIN SELECT RAISE(FAIL, 'injected marksent failure'); E
 	// 核心保证已在上面三项:attempt 推进 + 仍 pending + next_retry_at 退避到未来 → 下轮重投 attempt 受上限约束。
 }
 
-// send 成功 + 本次 attempt 达 maxAtt → markProgress MarkDead 并返回 true,once 据此跳过 MarkSent,
-// 最终 state=dead。修复前:once 无条件 MarkSent(WHERE 仅 id=?),把刚写的 dead 改回 sent,
-// 使"已达上限放弃投递"的记录被误标投递成功,B1。
+// send 成功 + 第 maxAtt 次尝试:
+//  1) DB 正常:应标记 sent(最后一次允许的投递成功不应误标 dead);
+//  2) MarkSent 失败:退回 markProgress,达上限置 dead 终止(不无限重投)。
 func TestCallbackSendSuccessMaxAttDead(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200) // send 成功(对端收到)
 	}))
 	defer srv.Close()
 	client := &http.Client{Timeout: 2 * time.Second, Transport: NewDialTransport(time.Second)}
-	st := newTestStore(t)
-	cfg := config.CallbackCfg{MaxAttempts: 2, BackoffBaseSec: 1, BackoffMaxSec: 10}
-	p := NewCallbackPump(st, client, time.Second, cfg, testLog())
 
-	now := time.Now()
-	cb := &domain.Callback{JobID: 1, AppID: 1, EventStatus: "running", URL: srv.URL, Payload: "{}",
-		State: domain.CallbackPending, NextRetryAt: &now, Attempt: 1} // attempt+1=2 >= MaxAttempts=2 → dead
-	if err := st.Callback.Create(cb); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("healthy_db_marks_sent", func(t *testing.T) {
+		st := newTestStore(t)
+		cfg := config.CallbackCfg{MaxAttempts: 2, BackoffBaseSec: 1, BackoffMaxSec: 10}
+		p := NewCallbackPump(st, client, time.Second, cfg, testLog())
+		now := time.Now()
+		cb := &domain.Callback{JobID: 1, AppID: 1, EventStatus: "running", URL: srv.URL, Payload: "{}",
+			State: domain.CallbackPending, NextRetryAt: &now, Attempt: 1}
+		if err := st.Callback.Create(cb); err != nil {
+			t.Fatal(err)
+		}
+		p.once(context.Background())
+		var got domain.Callback
+		if err := st.DB.First(&got, cb.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if got.State != domain.CallbackSent {
+			t.Errorf("最后一次尝试 HTTP 200 且 DB 正常应标记 sent, got %s", got.State)
+		}
+	})
 
-	p.once(context.Background())
-
-	var got domain.Callback
-	if err := st.DB.First(&got, cb.ID).Error; err != nil {
-		t.Fatal(err)
-	}
-	if got.State != domain.CallbackDead {
-		t.Errorf("send 成功 + 达 maxAtt 应终止为 dead(不被 MarkSent 覆盖), got %s", got.State)
-	}
+	t.Run("marksent_fail_at_max_marks_dead", func(t *testing.T) {
+		st := newTestStore(t)
+		if err := st.DB.Exec(`CREATE TRIGGER fail_sent BEFORE UPDATE ON instance_callback
+WHEN NEW.state = 'sent' BEGIN SELECT RAISE(FAIL, 'injected marksent failure'); END`).Error; err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.CallbackCfg{MaxAttempts: 2, BackoffBaseSec: 1, BackoffMaxSec: 10}
+		p := NewCallbackPump(st, client, time.Second, cfg, testLog())
+		now := time.Now()
+		cb := &domain.Callback{JobID: 1, AppID: 1, EventStatus: "running", URL: srv.URL, Payload: "{}",
+			State: domain.CallbackPending, NextRetryAt: &now, Attempt: 1}
+		if err := st.Callback.Create(cb); err != nil {
+			t.Fatal(err)
+		}
+		p.once(context.Background())
+		var got domain.Callback
+		if err := st.DB.First(&got, cb.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if got.State != domain.CallbackDead {
+			t.Errorf("MarkSent 失败且达 maxAtt 应终止为 dead, got %s", got.State)
+		}
+	})
 }
 
 // *WithCallback 的 build 闭包应拿到 tx 内 UPDATE 后 SELECT 出的最新行(事件瞬间值),

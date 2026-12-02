@@ -1,6 +1,7 @@
 package own
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"time"
@@ -79,6 +80,11 @@ func AutoLoginHandler(login *auth.LoginService, enabled bool) gin.HandlerFunc {
 			fail(c, http.StatusUnauthorized, err.Error())
 			return
 		}
+		if sess.Role != auth.RoleAdmin {
+			// 防御:若管理员已改名且存在同名 app(admin/admin123),自动登录绝不回退登入 app 账户。
+			fail(c, http.StatusUnauthorized, "自动登录仅限默认管理员账户")
+			return
+		}
 		ok(c, LoginResp{
 			Token: sess.Token, Role: string(sess.Role), Username: sess.Username,
 			AppID: sess.AppID, AppName: sess.AppName, ExpiresAt: sess.ExpiresAt,
@@ -140,13 +146,15 @@ type loginWin struct {
 	start time.Time
 }
 
-// newLoginRateLimiter max<=0 返回 nil(表示不限流,nil.allow 恒放行)。否则启动后台回收。
-func newLoginRateLimiter(maxPerMin int) *loginRateLimiter {
+const maxLoginRateLimitEntries = 10000
+
+// newLoginRateLimiter max<=0 返回 nil(表示不限流,nil.allow 恒放行)。否则启动随 ctx 退出的后台回收。
+func newLoginRateLimiter(ctx context.Context, maxPerMin int) *loginRateLimiter {
 	if maxPerMin <= 0 {
 		return nil
 	}
 	l := &loginRateLimiter{window: time.Minute, max: maxPerMin, hits: map[string]*loginWin{}}
-	go l.reapLoop()
+	go l.reapLoop(ctx)
 	return l
 }
 
@@ -160,6 +168,18 @@ func (l *loginRateLimiter) allow(ip string) bool {
 	defer l.mu.Unlock()
 	w, ok := l.hits[ip]
 	if !ok || now.Sub(w.start) >= l.window {
+		if !ok && len(l.hits) >= maxLoginRateLimitEntries {
+			// 先回收已过期条目;仍满则直接拒绝新 IP,防海量伪造来源打爆内存。
+			cutoff := now.Add(-l.window)
+			for k, v := range l.hits {
+				if v.start.Before(cutoff) {
+					delete(l.hits, k)
+				}
+			}
+			if len(l.hits) >= maxLoginRateLimitEntries {
+				return false
+			}
+		}
 		l.hits[ip] = &loginWin{n: 1, start: now}
 		return true
 	}
@@ -167,25 +187,35 @@ func (l *loginRateLimiter) allow(ip string) bool {
 	return w.n <= l.max
 }
 
-// reapLoop 周期回收过期窗口条目,避免长期 churn 下 hits map 无限增长。随进程退出终止。
-func (l *loginRateLimiter) reapLoop() {
+// reapLoop 周期回收过期窗口条目,随 ctx 取消退出,避免协程泄漏与 hits map 无限增长。
+func (l *loginRateLimiter) reapLoop(ctx context.Context) {
 	t := time.NewTicker(l.window)
 	defer t.Stop()
-	for range t.C {
-		cutoff := time.Now().Add(-l.window)
-		l.mu.Lock()
-		for ip, w := range l.hits {
-			if w.start.Before(cutoff) {
-				delete(l.hits, ip)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			cutoff := time.Now().Add(-l.window)
+			l.mu.Lock()
+			for ip, w := range l.hits {
+				if w.start.Before(cutoff) {
+					delete(l.hits, ip)
+				}
 			}
+			l.mu.Unlock()
 		}
-		l.mu.Unlock()
 	}
 }
 
 // LoginRateLimit 登录端点 IP 限流中间件。maxPerMin<=0 时 no-op(不限流,直接放行)。
 func LoginRateLimit(maxPerMin int) gin.HandlerFunc {
-	rl := newLoginRateLimiter(maxPerMin)
+	return LoginRateLimitWithCtx(context.Background(), maxPerMin)
+}
+
+// LoginRateLimitWithCtx 带 ctx 生命周期管理的登录限流中间件(可跨 /login 与 /auto-login 共享实例)。
+func LoginRateLimitWithCtx(ctx context.Context, maxPerMin int) gin.HandlerFunc {
+	rl := newLoginRateLimiter(ctx, maxPerMin)
 	return func(c *gin.Context) {
 		if !rl.allow(c.ClientIP()) {
 			c.AbortWithStatusJSON(http.StatusTooManyRequests,

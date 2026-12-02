@@ -102,3 +102,11 @@ func TestFetchJobsBadAddr(t *testing.T) {
 		t.Error("非 http(s) 期望报错")
 	}
 }
+
+func TestPJResultExplicitSuccessFalse(t *testing.T) {
+	f := false
+	r := pjResult{Success: &f, Data: json.RawMessage(`[]`), Message: "auth failed"}
+	if r.ok() {
+		t.Fatal("显式 success=false 即使 data 非空也必须判失败")
+	}
+}

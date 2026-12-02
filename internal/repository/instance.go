@@ -2,11 +2,26 @@ package repository
 
 import (
 	"time"
+	"unicode/utf8"
 
 	"gorm.io/gorm"
 
 	"tp-job/internal/domain"
 )
+
+// maxTextBytes 保护 MySQL TEXT(65,535 字节)列在严格模式下不因超大 result/progress_message 报 Error 1406 回滚事务。
+const maxTextBytes = 60000
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes || maxBytes <= 0 {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
 
 type InstanceStore struct{ db *gorm.DB }
 
@@ -38,26 +53,16 @@ func (s InstanceStore) GetLatestByRoot(rootID int64) (*domain.Instance, error) {
 	return &ins, nil
 }
 
-// MarkDispatched 实例派发成功:置 waiting_receive + 绑定承接 worker + start_time。
-//
-// 终态守护:若实例已被并发置终态(stop/cancel 或 worker /run 回报终态),则不覆盖回 waiting_receive,
-// 仅 status 受守护——worker_address/start_time 仍由第一条 UPDATE 无条件写入(审计"曾尝试派发")。
-// 返回 RowsAffected:rows>0 表示 status 真改(未终态,worker 真承接);rows==0 表示已被并发置终态(守护未改),
-// 调用方(dispatchToWorker)据此判断是否继续 Send。
-//
-// rows==0 的字段残留:此时 worker_address/start_time 已写入,但本次派发实际未送达(Send 不发生),
-// 该终态实例会在 UI 上显示一个从未承接它的 worker 地址。属可接受的审计残留(不影响执行:终态不被 Send);
-// 前端无法精确区分"真派发后置终态"与"未派发即置终态",故未在展示层特殊处理。
+// MarkDispatched 实例派发成功:单条原子 UPDATE 置 waiting_receive + 绑定承接 worker + start_time。
+// 仅当 status = queued 时生效(防覆盖并发已终态或已 running 实例,也不留下终态实例的 worker_address 脏字段)。
 func (s InstanceStore) MarkDispatched(id int64, workerAddress string) (int64, error) {
-	if err := s.db.Model(&domain.Instance{}).Where("id = ?", id).Updates(map[string]any{
-		"worker_address": workerAddress,
-		"start_time":     time.Now(),
-	}).Error; err != nil {
-		return 0, err
-	}
 	res := s.db.Model(&domain.Instance{}).
-		Where("id = ? AND status NOT IN ?", id, domain.TerminalStatuses()).
-		Update("status", domain.StatusWaitingReceive)
+		Where("id = ? AND status = ?", id, domain.StatusQueued).
+		Updates(map[string]any{
+			"worker_address": workerAddress,
+			"start_time":     time.Now(),
+			"status":         domain.StatusWaitingReceive,
+		})
 	return res.RowsAffected, res.Error
 }
 
@@ -102,7 +107,7 @@ func (s InstanceStore) List(f InstanceFilter) ([]domain.Instance, int64, error) 
 	if size < 1 {
 		size = 20
 	}
-	if err := q.Order("created_at DESC").Offset((page - 1) * size).Limit(size).Find(&list).Error; err != nil {
+	if err := q.Order("created_at DESC, id DESC").Offset((page - 1) * size).Limit(size).Find(&list).Error; err != nil {
 		return nil, 0, err
 	}
 	return list, total, nil
@@ -115,7 +120,7 @@ func (s InstanceStore) List(f InstanceFilter) ([]domain.Instance, int64, error) 
 func resultFields(status, result string) map[string]any {
 	fields := map[string]any{"status": status}
 	if result != "" {
-		fields["result"] = result
+		fields["result"] = truncateUTF8Bytes(result, maxTextBytes)
 	}
 	if domain.StatusTerminal(status) {
 		fields["end_time"] = time.Now()
@@ -132,19 +137,19 @@ func resultFields(status, result string) map[string]any {
 func forceStatusFields(status, result string) map[string]any {
 	fields := map[string]any{"status": status}
 	if result != "" {
-		fields["result"] = result
+		fields["result"] = truncateUTF8Bytes(result, maxTextBytes)
 	}
 	if domain.StatusTerminal(status) {
 		fields["end_time"] = time.Now()
 	} else {
-		fields["end_time"] = nil      // 复活:清空 end_time
-		fields["duration_ms"] = 0     // 复活:清空旧耗时(重新执行后由终态写入重算)
+		fields["end_time"] = nil  // 复活:清空 end_time
+		fields["duration_ms"] = 0 // 复活:清空旧耗时(重新执行后由终态写入重算)
 	}
 	return fields
 }
 
 // durationMillisFor 读实例当前 start_time/trigger_time,算 now 相对的执行耗时(毫秒),供终态写入注入。
-// start_time 派发时设置;为空(异常/迁移脏数据)退到 trigger_time;负值兜底 0。纯 Go 算——项目 sqlite/mysql
+// start_time 派发时设置;为空(异常/迁移脏数据)退到 trigger_time;零值或负值兜底 0。纯 Go 算——项目 sqlite/mysql
 // 双驱动,不能用 julianday/TIMESTAMPDIFF 等方言函数。
 func (s InstanceStore) durationMillisFor(db *gorm.DB, id int64, now time.Time) int64 {
 	var cur domain.Instance
@@ -154,6 +159,9 @@ func (s InstanceStore) durationMillisFor(db *gorm.DB, id int64, now time.Time) i
 	base := cur.TriggerTime
 	if cur.StartTime != nil {
 		base = *cur.StartTime
+	}
+	if base.IsZero() {
+		return 0
 	}
 	if d := now.Sub(base).Milliseconds(); d > 0 {
 		return d
@@ -278,7 +286,7 @@ func (s InstanceStore) ListGeneralizedActive(olderThan time.Time, limit int) ([]
 // limit>0 限制单次扫描量(防极端积压重启时一次性 load 打爆内存);调用方据 len==limit 判断是否还有剩余。
 func (s InstanceStore) ListQueued(limit int) ([]domain.Instance, error) {
 	var list []domain.Instance
-	q := s.db.Where("status = ?", domain.StatusQueued)
+	q := s.db.Where("status = ?", domain.StatusQueued).Order("trigger_time ASC, id ASC")
 	if limit > 0 {
 		q = q.Limit(limit)
 	}
@@ -346,29 +354,27 @@ func (s InstanceStore) CreateWithCallback(ins *domain.Instance, build func(lates
 	})
 }
 
-// MarkDispatchedWithCallback 置 waiting_receive;status 真变化(rows>0)且 build(latest) 非 nil 才插回调。
-// rows==0(终态守护)时不插回调;worker_address/start_time 残留语义同 MarkDispatched。
+// MarkDispatchedWithCallback 置 waiting_receive;单条原子 UPDATE(WHERE status=queued),
+// status 真变化(rows>0)且 build(latest) 非 nil 才插回调。
 func (s InstanceStore) MarkDispatchedWithCallback(id int64, workerAddress string, build func(latest *domain.Instance) *domain.Callback) (int64, error) {
 	if build == nil {
 		return s.MarkDispatched(id, workerAddress) // 无回调走原路径,免事务开销(返回真实 rows)
 	}
 	var rows int64
 	err := s.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&domain.Instance{}).Where("id = ?", id).Updates(map[string]any{
-			"worker_address": workerAddress,
-			"start_time":     time.Now(),
-		}).Error; err != nil {
-			return err
-		}
 		res := tx.Model(&domain.Instance{}).
-			Where("id = ? AND status NOT IN ?", id, domain.TerminalStatuses()).
-			Update("status", domain.StatusWaitingReceive)
+			Where("id = ? AND status = ?", id, domain.StatusQueued).
+			Updates(map[string]any{
+				"worker_address": workerAddress,
+				"start_time":     time.Now(),
+				"status":         domain.StatusWaitingReceive,
+			})
 		if res.Error != nil {
 			return res.Error
 		}
 		rows = res.RowsAffected
 		if rows == 0 {
-			return nil // 已终态守护未改
+			return nil // 已终态或已派发,守护未改
 		}
 		var latest domain.Instance
 		if err := tx.Where("id = ?", id).First(&latest).Error; err != nil {
@@ -401,7 +407,7 @@ func (s InstanceStore) UpdateResultWithProgressAndCallback(id int64, status, res
 			fields["progress"] = *progress
 		}
 		if progressMsg != nil {
-			fields["progress_message"] = *progressMsg
+			fields["progress_message"] = truncateUTF8Bytes(*progressMsg, maxTextBytes)
 		}
 		if domain.StatusTerminal(status) {
 			if now, ok := fields["end_time"].(time.Time); ok {
@@ -441,10 +447,10 @@ func (s InstanceStore) UpdateProgressWithCallback(id int64, progress float64, pr
 			"progress": progress,
 		}
 		if progressMsg != nil {
-			fields["progress_message"] = *progressMsg
+			fields["progress_message"] = truncateUTF8Bytes(*progressMsg, maxTextBytes)
 		}
 		if result != nil {
-			fields["result"] = *result
+			fields["result"] = truncateUTF8Bytes(*result, maxTextBytes)
 		}
 		res := tx.Model(&domain.Instance{}).
 			Where("id = ? AND status NOT IN ?", id, domain.TerminalStatuses()).
@@ -487,7 +493,7 @@ func (s InstanceStore) FailDispatchWithCallback(id int64, reason string, build f
 			"end_time":       time.Now(),
 		}
 		if reason != "" {
-			fields["result"] = reason
+			fields["result"] = truncateUTF8Bytes(reason, maxTextBytes)
 		}
 		res := tx.Model(&domain.Instance{}).
 			Where("id = ? AND status NOT IN ?", id, domain.TerminalStatuses()).
@@ -554,7 +560,14 @@ func (s InstanceStore) MarkSkippedWithCallback(id int64, reason string, build fu
 // SetStatusWithCallback 强制写状态(无守护);rows>0 且 build(latest) 非 nil 才插回调。
 func (s InstanceStore) SetStatusWithCallback(id int64, status, result string, build func(latest *domain.Instance) *domain.Callback) (int64, error) {
 	if build == nil {
-		return 0, s.SetStatus(id, status, result) // 无回调走原路径
+		fields := forceStatusFields(status, result)
+		if domain.StatusTerminal(status) {
+			if now, ok := fields["end_time"].(time.Time); ok {
+				fields["duration_ms"] = s.durationMillisFor(s.db, id, now)
+			}
+		}
+		res := s.db.Model(&domain.Instance{}).Where("id = ?", id).Updates(fields)
+		return res.RowsAffected, res.Error
 	}
 	var rows int64
 	err := s.db.Transaction(func(tx *gorm.DB) error {

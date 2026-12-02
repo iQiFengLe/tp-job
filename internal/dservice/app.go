@@ -18,6 +18,7 @@ var (
 	ErrAppNotFound     = errors.New("app 不存在")
 	ErrAppUnauthorized = errors.New("app 认证失败")
 	ErrAppValidate     = errors.New("app 参数校验失败")
+	ErrAppDuplicate    = errors.New("app_name 已存在")
 	ErrAppInUse        = errors.New("app 下仍存在 job,无法删除")
 	ErrJobNotFound     = errors.New("job 不存在")
 	ErrJobValidate     = errors.New("job 参数校验失败")
@@ -48,8 +49,21 @@ func (s *AppService) Create(appName, password string, status int8) (*domain.App,
 	if appName == "" {
 		return nil, fmt.Errorf("%w: app_name 不能为空", ErrAppValidate)
 	}
+	if len(appName) > 128 {
+		return nil, fmt.Errorf("%w: app_name 长度不能超过 128 字节", ErrAppValidate)
+	}
+	if status != 0 && status != 1 {
+		return nil, fmt.Errorf("%w: status 只能为 0 或 1", ErrAppValidate)
+	}
 	if err := validatePassword(password); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAppValidate, err)
+	}
+	exists, err := s.st.App.NameExists(appName, 0)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		return nil, ErrAppDuplicate
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
@@ -67,11 +81,24 @@ func (s *AppService) Create(appName, password string, status int8) (*domain.App,
 
 // Update 更新可变字段。
 func (s *AppService) Update(id int64, appName *string, password *string, status *int8) error {
+	if _, err := s.Get(id); err != nil {
+		return err
+	}
 	fields := map[string]any{}
 	if appName != nil {
 		n := strings.TrimSpace(*appName)
 		if n == "" {
 			return fmt.Errorf("%w: app_name 不能为空", ErrAppValidate)
+		}
+		if len(n) > 128 {
+			return fmt.Errorf("%w: app_name 长度不能超过 128 字节", ErrAppValidate)
+		}
+		exists, err := s.st.App.NameExists(n, id)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return ErrAppDuplicate
 		}
 		fields["app_name"] = n
 	}
@@ -86,6 +113,9 @@ func (s *AppService) Update(id int64, appName *string, password *string, status 
 		fields["password"] = string(hash)
 	}
 	if status != nil {
+		if *status != 0 && *status != 1 {
+			return fmt.Errorf("%w: status 只能为 0 或 1", ErrAppValidate)
+		}
 		fields["status"] = *status
 	}
 	if len(fields) == 0 {
@@ -94,16 +124,25 @@ func (s *AppService) Update(id int64, appName *string, password *string, status 
 	return s.st.App.Update(id, fields)
 }
 
-// Delete 删除;名下有 job 则拒绝。
+// Delete 删除;名下有 job 则拒绝(同事务校验+删除防竞态孤儿 job)。
 func (s *AppService) Delete(id int64) error {
-	var n int64
-	if err := s.st.DB.Model(&domain.Job{}).Where("app_id = ?", id).Count(&n).Error; err != nil {
-		return err
-	}
-	if n > 0 {
-		return ErrAppInUse
-	}
-	return s.st.App.Delete(id)
+	return s.st.DB.Transaction(func(tx *gorm.DB) error {
+		var n int64
+		if err := tx.Model(&domain.Job{}).Where("app_id = ?", id).Count(&n).Error; err != nil {
+			return err
+		}
+		if n > 0 {
+			return ErrAppInUse
+		}
+		res := tx.Where("id = ?", id).Delete(&domain.App{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrAppNotFound
+		}
+		return nil
+	})
 }
 
 func (s *AppService) Get(id int64) (*domain.App, error) {

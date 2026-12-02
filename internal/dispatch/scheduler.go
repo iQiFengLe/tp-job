@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math"
 	"math/rand"
 	"sort"
 	"strconv"
@@ -87,6 +89,9 @@ func NewScheduler(st *repository.Store, exec domain.Executor, il *instancelog.Lo
 	if interval <= 0 {
 		interval = time.Second
 	}
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	if cbBuilder == nil {
 		cbBuilder = NoopCallbackBuilder{}
 	}
@@ -125,10 +130,10 @@ func (s *Scheduler) inWarmup(now time.Time) bool {
 // 判定 worker 在线性所需。main 应在 HTTP 启动前调用;优雅关闭时 cancel ctx 后调 Wait。
 func (s *Scheduler) Start(ctx context.Context, reg *workerreg.Registry) {
 	s.reg = reg // 存句柄:派发 AcquireInflight / 终态 ReleaseInflight(负载感知选址);派发循环在 Start 后才跑,来得及
-	s.goTrack(func() { s.Run(ctx) })
-	s.goTrack(func() { s.RunManualDispatcher(ctx) })
-	s.goTrack(func() { s.RunInstanceReaper(ctx, reg) })
-	s.goTrack(func() { s.RunRetryPump(ctx) })
+	s.goTrackCtx(ctx, func() { s.Run(ctx) })
+	s.goTrackCtx(ctx, func() { s.RunManualDispatcher(ctx) })
+	s.goTrackCtx(ctx, func() { s.RunInstanceReaper(ctx, reg) })
+	s.goTrackCtx(ctx, func() { s.RunRetryPump(ctx) })
 }
 
 // Wait 阻塞至所有 Start 启动的循环及在飞派发协程退出。应在 ctx 取消后调用,并配合超时
@@ -154,11 +159,15 @@ func (s *Scheduler) stopTimers() {
 // fn 正常返回(ctx 取消)则退出。派发子协程(execute/runManualHeld/retryInstance)自带 recover 且正常 return,
 // 不会触发重启(它们是一次性任务,panic 已被自身 recover 兜底)。
 func (s *Scheduler) goTrack(fn func()) {
+	s.goTrackCtx(context.Background(), fn)
+}
+
+func (s *Scheduler) goTrackCtx(ctx context.Context, fn func()) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		for {
-			if s.runTracked(fn) {
+			if s.runTracked(ctx, fn) {
 				return // fn 正常结束(ctx 取消);panic 路径 runTracked 返回 false,for 循环重启
 			}
 		}
@@ -166,12 +175,25 @@ func (s *Scheduler) goTrack(fn func()) {
 }
 
 // runTracked 执行 fn:正常返回 true;panic 时 recover+log+1s 退避后返回 false(供 goTrack 决定是否重启)。
-// 退避防 panic 死循环刷屏;优雅关闭时正常路径不经此 sleep(fn 随 ctx 取消正常返回)。
-func (s *Scheduler) runTracked(fn func()) (ok bool) {
+// ctx 已取消时不再重启,避免关闭期陷入 panic 死循环。
+func (s *Scheduler) runTracked(ctx context.Context, fn func()) (ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
+			if ctx != nil && ctx.Err() != nil {
+				s.log.Error("后台循环关闭期 panic,停止重启", "panic", r)
+				ok = true
+				return
+			}
 			s.log.Error("后台循环 panic,1s 后重启(防调度/reaper/retry 静默停止)", "panic", r)
-			time.Sleep(time.Second)
+			if ctx != nil {
+				select {
+				case <-ctx.Done():
+					ok = true
+				case <-time.After(time.Second):
+				}
+			} else {
+				time.Sleep(time.Second)
+			}
 		} else {
 			ok = true
 		}
@@ -204,6 +226,10 @@ const maxScanSleep = time.Minute
 func (s *Scheduler) Run(ctx context.Context) {
 	s.log.Info("domain 调度器启动", "interval", s.interval)
 	for {
+		if ctx.Err() != nil {
+			s.log.Info("domain 调度器停止")
+			return
+		}
 		s.runOnce(ctx)
 		delay := s.nextScanDelay()
 		t := time.NewTimer(delay)
@@ -254,12 +280,18 @@ func (s *Scheduler) NotifyScheduleChanged() {
 }
 
 func (s *Scheduler) runOnce(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	jobs, err := s.store.Job.ListDue(time.Now(), s.limit)
 	if err != nil {
 		s.log.Error("扫描到期 job 失败", "err", err)
 		return
 	}
 	for i := range jobs {
+		if ctx.Err() != nil {
+			return
+		}
 		job := jobs[i] // 副本,避免闭包捕获循环变量
 		s.dispatch(ctx, &job)
 	}
@@ -294,33 +326,52 @@ func (s *Scheduler) execute(ctx context.Context, job *domain.Job, oldNext time.T
 	}()
 
 	now := time.Now()
-	newNext, nerr := schedtime.NextByKind(job.ScheduleKind, job.ScheduleExpr, now)
-	if nerr != nil {
-		if errors.Is(nerr, schedtime.ErrNoFutureTrigger) {
-			// 已过期的合法一次性 cron:无未来触发是预期终态(一次性任务触发完即止),静默置 nil 停摆,不告警。
-			newNext = nil
-		} else {
-			// 表达式非法(被改坏/边界解析失败):不静默置 nil 停摆——先 error 告警,再置 nil 暂停
-			// 该 job 自动调度,等管理员修表达式后 update 触发重算(比旧版静默吞错多了告警)。
-			s.log.Error("推算下次执行失败,暂停该 job 自动调度",
-				"job_id", job.ID, "kind", job.ScheduleKind, "expr", job.ScheduleExpr, "err", nerr)
-			newNext = nil
-		}
-	}
-
-	// 生效窗口(可选 StartTime/EndTime):仅约束自动调度,手动触发不受限。
-	// 窗口外不创建实例,但仍推进游标——start 前一次性跳到窗口开始(避免每 tick 空耗),
-	// end 后置 nil 停摆(保持 enabled,改 end_time 可续期)。
+	var newNext *time.Time
 	inWindow := true
 	if job.StartTime != nil && now.Before(*job.StartTime) {
 		inWindow = false
-		if newNext == nil || newNext.Before(*job.StartTime) {
-			newNext = job.StartTime
+		// 窗口未开始:推算不早于 StartTime 的首个合法触发时刻(不直接硬赋 StartTime,避免 cron 偏离计划或复活过期一次性任务)。
+		switch job.ScheduleKind {
+		case "cron", "run_at":
+			n, nerr := schedtime.NextByKind(job.ScheduleKind, job.ScheduleExpr, job.StartTime.Add(-time.Nanosecond))
+			if nerr == nil {
+				newNext = n
+			} else if !errors.Is(nerr, schedtime.ErrNoFutureTrigger) {
+				s.log.Error("推算窗口起始下次执行失败,暂停该 job 自动调度",
+					"job_id", job.ID, "kind", job.ScheduleKind, "expr", job.ScheduleExpr, "err", nerr)
+			}
+		case "fix_rate", "fix_delay", "delay":
+			st := job.StartTime.In(time.Local)
+			newNext = &st
 		}
-	}
-	if job.EndTime != nil && now.After(*job.EndTime) {
+	} else if job.EndTime != nil && now.After(*job.EndTime) {
 		inWindow = false
 		newNext = nil
+	} else if job.ScheduleKind == "fix_delay" {
+		// fix_delay(固定延迟):执行期间先置 nil,等本实例进入终态后由 OnInstanceTerminal 从完成时刻起算下次执行。
+		newNext = nil
+	} else {
+		n, nerr := schedtime.NextByKind(job.ScheduleKind, job.ScheduleExpr, now)
+		if nerr != nil {
+			if errors.Is(nerr, schedtime.ErrNoFutureTrigger) {
+				// 已过期的合法一次性 cron:无未来触发是预期终态(一次性任务触发完即止),静默置 nil 停摆,不告警。
+				newNext = nil
+			} else {
+				// 表达式非法(被改坏/边界解析失败):先 error 告警,再置 nil 暂停自动调度。
+				s.log.Error("推算下次执行失败,暂停该 job 自动调度",
+					"job_id", job.ID, "kind", job.ScheduleKind, "expr", job.ScheduleExpr, "err", nerr)
+				newNext = nil
+			}
+		} else {
+			newNext = n
+		}
+	}
+	if job.EndTime != nil && newNext != nil && newNext.After(*job.EndTime) {
+		newNext = nil
+	}
+	if newNext != nil {
+		lv := newNext.In(time.Local)
+		newNext = &lv
 	}
 
 	ok, err := s.store.Job.AdvanceNextRun(job.ID, oldNext, newNext)
@@ -453,23 +504,35 @@ func (s *Scheduler) SubmitManualWithOptions(job *domain.Job, priority int, insta
 	return ins.ID, nil
 }
 
+// scheduleTimer 在 timerMu 保护下登记延迟回调,防止短延迟 timer 先于登记完成而永久泄漏 s.timers 条目。
+func (s *Scheduler) scheduleTimer(insID int64, delay time.Duration, fn func()) {
+	s.timerMu.Lock()
+	defer s.timerMu.Unlock()
+	if old, ok := s.timers[insID]; ok {
+		old.Stop()
+	}
+	var fired bool
+	t := time.AfterFunc(delay, func() {
+		s.timerMu.Lock()
+		fired = true
+		delete(s.timers, insID)
+		s.timerMu.Unlock()
+		fn()
+	})
+	if !fired {
+		s.timers[insID] = t
+	}
+}
+
 // enqueueManual 把已落库的 queued 实例加入优先队列。delay<=0 立即入队;delay>0 起 timer 到点入队。
 func (s *Scheduler) enqueueManual(ins *domain.Instance, job *domain.Job, priority int, delay time.Duration) {
 	if delay <= 0 {
 		s.pushPending(ins, job, priority)
 		return
 	}
-	// 起 timer 到点入队,并登记到 timers 供 Wait 前 stopTimers 取消(防关闭后悬挂回调)。
-	// 回调执行后自删;重启时未触发的延迟丢失,但实例已落库 queued,由 RecoverQueued 兜底。
-	t := time.AfterFunc(delay, func() {
+	s.scheduleTimer(ins.ID, delay, func() {
 		s.pushPending(ins, job, priority)
-		s.timerMu.Lock()
-		delete(s.timers, ins.ID)
-		s.timerMu.Unlock()
 	})
-	s.timerMu.Lock()
-	s.timers[ins.ID] = t
-	s.timerMu.Unlock()
 }
 
 // pushPending 入队一条手动实例并唤醒派发器。
@@ -484,8 +547,13 @@ func (s *Scheduler) pushPending(ins *domain.Instance, job *domain.Job, priority 
 }
 
 // RunManualDispatcher 按 MaxConcurrency 消费手动队列:抢任务级槽 → 派发(槽随实例生命周期)。
+// 避免全局队头阻塞:若队首任务槽满,暂存至本轮 deferred 并继续尝试堆中后续其他任务,
+// 全部尝试完后再将 deferred 放回堆中等待 wake/退避,消除跨任务/跨应用饥饿。
 func (s *Scheduler) RunManualDispatcher(ctx context.Context) {
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		if s.pendingLen() == 0 {
 			select {
 			case <-ctx.Done():
@@ -493,54 +561,59 @@ func (s *Scheduler) RunManualDispatcher(ctx context.Context) {
 			case <-s.wake:
 			}
 		}
-		item, ok := s.popPending()
-		if !ok {
-			continue
-		}
-		if !s.tryAcquire(item.job.ID, item.job.MaxConcurrency) {
-			// 超限:实例仍为 queued,丢回队列尾部,等槽释放(wake)或兜底退避后重试。
-			// 不归还槽(未抢到)。wake 由 releaseByJob/releaseByInstance 在槽释放时发出,
-			// 使排队实例在终态/失败释放后立即被重派,而非盲轮询。
-			//
-			// re-push 前 Get 刷新 priority:SetPriority 可能在本 item 已 pop(脱离 pqIndex)期间改了 DB,
-			// 不刷新会以旧 priority 重排,使该次调整延迟生效到下次重启。re-push 是并发满的异常路径
-			// (不高频),一次 DB Get 可接受。顺带:若实例在 pop 期间已被 stop/cancel 置终态,直接丢弃
-			// 不 re-push(免一次无意义入堆→再 pop→runManualHeld 终态跳过)。此处不释放槽——本分支
-			// tryAcquire 本就失败(slots 未++)、实例一直 queued 从未进在飞集合,无槽可归;误调
-			// releaseByJob 会减掉别人占的 slots,致 MaxConcurrency 失效超发。
+		var deferred []*manualItem
+		dispatched := false
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			item, ok := s.popPending()
+			if !ok {
+				break
+			}
+			if s.tryAcquire(item.job.ID, item.job.MaxConcurrency) {
+				s.goTrack(func() { s.runManualHeld(ctx, item) })
+				dispatched = true
+				break
+			}
+			// 槽满:顺带查 DB 刷新 priority 或丢弃已并发终态实例,放入 deferred 继续试后续任务。
 			if cur, err := s.store.Instance.Get(item.ins.ID); err == nil {
 				if domain.StatusTerminal(cur.Status) {
-					select {
-					case <-ctx.Done():
-						return
-					case <-s.wake:
-					case <-time.After(100 * time.Millisecond):
-					}
 					continue
 				}
 				item.priority = cur.Priority
 			}
+			deferred = append(deferred, item)
+		}
+		if len(deferred) > 0 {
 			s.pqMu.Lock()
-			heap.Push(&s.pq, item) // 同指针 re-push;Push 内重置 pqIdx 无残留;复用原 seq 保 FIFO 原位
-			s.pqIndex[item.ins.ID] = item
+			for _, item := range deferred {
+				heap.Push(&s.pq, item) // 复用原 seq 保同级 FIFO 原位
+				s.pqIndex[item.ins.ID] = item
+			}
 			s.pqMu.Unlock()
+		}
+		if !dispatched {
 			select {
 			case <-ctx.Done():
 				return
 			case <-s.wake:
 			case <-time.After(100 * time.Millisecond):
 			}
-			continue
 		}
-		s.goTrack(func() { s.runManualHeld(ctx, item) })
 	}
 }
 
 func (s *Scheduler) runManualHeld(ctx context.Context, item *manualItem) {
+	bound := false
 	defer func() {
 		if r := recover(); r != nil {
 			s.log.Error("手动触发 panic", "job_id", item.job.ID, "panic", r)
-			s.releaseByInstance(item.ins.ID)
+			if bound {
+				s.releaseByInstance(item.ins.ID)
+			} else {
+				s.releaseByJob(item.job.ID)
+			}
 		}
 	}()
 	// 派发前查 DB:延迟入队(time.AfterFunc)或排队期间,实例可能已被 OpenAPI stop/cancel 改成终态。
@@ -556,6 +629,7 @@ func (s *Scheduler) runManualHeld(ctx context.Context, item *manualItem) {
 		return
 	}
 	s.bindHeld(item.ins.ID, item.job.AppID, item.job.ID)
+	bound = true
 	// 选后即绑派发(同 execute,详见 dispatchToWorker)。
 	if s.dispatchToWorker(ctx, item.job, item.ins, "手动触发派发") != dispatchNoWorker {
 		return
@@ -637,13 +711,17 @@ func (s *Scheduler) RecoverQueued() error {
 		}
 		return list[i].CreatedAt.Before(list[j].CreatedAt)
 	})
+	jobs, err := s.loadJobs(list)
+	if err != nil {
+		return err
+	}
 	s.pqMu.Lock()
 	defer s.pqMu.Unlock()
 	for i := range list {
 		ins := list[i]
-		job, err := s.store.Job.Get(ins.AppID, ins.JobID)
-		if err != nil {
-			s.log.Warn("恢复 queued 实例时 job 不存在,跳过", "instance_id", ins.ID, "err", err)
+		job := jobs[ins.JobID]
+		if job == nil {
+			s.log.Warn("恢复 queued 实例时 job 不存在,跳过", "instance_id", ins.ID, "job_id", ins.JobID)
 			continue
 		}
 		s.pqSeq++
@@ -678,7 +756,10 @@ func (s *Scheduler) RecoverStaleActive(grace time.Duration) error {
 	if err != nil {
 		return err
 	}
-	jobs := s.loadJobs(list) // 批量预加载,消除 scheduleRetry 的逐实例 Job.Get
+	jobs, err := s.loadJobs(list) // 批量预加载,消除 scheduleRetry 的逐实例 Job.Get
+	if err != nil {
+		return err
+	}
 	for i := range list {
 		ins := list[i]
 		job := jobs[ins.JobID]
@@ -692,9 +773,29 @@ func (s *Scheduler) RecoverStaleActive(grace time.Duration) error {
 		}
 		s.appendLogRaw(&ins, "REAP", "error", "失败转移: 服务重启前未完成")
 		s.scheduleRetry(&ins, job)
+		s.OnInstanceTerminal(&ins)
 	}
 	if n := len(list); n > 0 {
 		s.log.Info("已清理重启前超 grace 的未终结实例(近期实例交 reaper 判定;有余力者由 RetryPump 重派)", "count", n, "grace", grace)
+	}
+	// 为重启前存活(未超 grace)的在飞实例重建内存并发槽,防止重启瞬间串行/限流任务被并发重复派发。
+	surviving, err := s.store.Instance.ListGeneralizedActive(time.Time{}, 5000)
+	if err != nil {
+		s.log.Warn("重建在飞并发槽查询失败", "err", err)
+		return nil
+	}
+	if len(surviving) > 0 {
+		s.slotMu.Lock()
+		for i := range surviving {
+			ins := surviving[i]
+			if _, exists := s.held[ins.ID]; exists {
+				continue
+			}
+			s.held[ins.ID] = heldSlot{appID: ins.AppID, jobID: ins.JobID}
+			s.slots[ins.JobID]++
+		}
+		s.slotMu.Unlock()
+		s.log.Info("已为重启前存活在飞实例重建并发槽", "count", len(surviving))
 	}
 	return nil
 }
@@ -800,6 +901,119 @@ func (s *Scheduler) ReleaseInFlight(insID int64) {
 	s.releaseByInstance(insID)
 }
 
+// ScheduleRetry 供 dservice 在 worker 回报 failed/timeout 后衔接 DB 驱动自动重试。
+func (s *Scheduler) ScheduleRetry(ins *domain.Instance, job *domain.Job) {
+	s.scheduleRetry(ins, job)
+}
+
+// RequeueUnbound 供 dservice 在 worker 解绑(回报 queued)手动实例后重新入队等待派发。
+func (s *Scheduler) RequeueUnbound(ins *domain.Instance) {
+	if ins == nil {
+		return
+	}
+	job, err := s.store.Job.Get(ins.AppID, ins.JobID)
+	if err != nil {
+		s.log.Warn("解绑重入队加载 job 失败", "instance_id", ins.ID, "job_id", ins.JobID, "err", err)
+		return
+	}
+	s.requeueAfterNoWorker(ins, job, ins.Priority)
+}
+
+// ReleaseJobInFlight 删除 job 时清理其全部在飞槽、worker 在飞计数、内存排队项与延迟 timer,防泄漏。
+func (s *Scheduler) ReleaseJobInFlight(jobID int64) {
+	type workerRel struct {
+		appID int64
+		addr  string
+	}
+	var toRelease []workerRel
+	var insIDs []int64
+	s.slotMu.Lock()
+	for insID, h := range s.held {
+		if h.jobID == jobID {
+			delete(s.held, insID)
+			insIDs = append(insIDs, insID)
+			if h.addr != "" {
+				toRelease = append(toRelease, workerRel{appID: h.appID, addr: h.addr})
+			}
+		}
+	}
+	delete(s.slots, jobID)
+	s.slotMu.Unlock()
+
+	if s.reg != nil {
+		for _, r := range toRelease {
+			s.reg.ReleaseInflight(r.appID, r.addr)
+		}
+	}
+
+	s.pqMu.Lock()
+	for insID, item := range s.pqIndex {
+		if item.job != nil && item.job.ID == jobID {
+			heap.Remove(&s.pq, item.pqIdx)
+			delete(s.pqIndex, insID)
+			insIDs = append(insIDs, insID)
+		}
+	}
+	s.pqMu.Unlock()
+
+	if len(insIDs) > 0 {
+		s.timerMu.Lock()
+		for _, id := range insIDs {
+			if t, ok := s.timers[id]; ok {
+				t.Stop()
+				delete(s.timers, id)
+			}
+		}
+		s.timerMu.Unlock()
+	}
+	s.notifyWake()
+}
+
+// OnInstanceTerminal 实例进入终态后回调:对 fix_delay 自动调度任务按完成时刻推算下次执行时间。
+func (s *Scheduler) OnInstanceTerminal(ins *domain.Instance) {
+	if ins == nil || ins.TriggerType != "auto" {
+		return
+	}
+	job, err := s.store.Job.Get(ins.AppID, ins.JobID)
+	if err != nil || !job.Enabled || job.ScheduleKind != "fix_delay" {
+		return
+	}
+	now := time.Now()
+	if job.EndTime != nil && now.After(*job.EndTime) {
+		return
+	}
+	next, err := schedtime.NextByKind(job.ScheduleKind, job.ScheduleExpr, now)
+	if err != nil || next == nil {
+		return
+	}
+	if job.StartTime != nil && next.Before(*job.StartTime) {
+		st := job.StartTime.In(time.Local)
+		next = &st
+	}
+	if job.EndTime != nil && next.After(*job.EndTime) {
+		return
+	}
+	lv := next.In(time.Local)
+	if err := s.store.Job.Update(job.ID, map[string]any{"next_run_time": lv}); err != nil {
+		s.log.Error("fix_delay 完成推进 next_run_time 失败", "job_id", job.ID, "err", err)
+		return
+	}
+	s.NotifyScheduleChanged()
+}
+
+func (s *Scheduler) isQueuedInMemory(insID int64) bool {
+	s.pqMu.Lock()
+	_, inPQ := s.pqIndex[insID]
+	s.pqMu.Unlock()
+	if inPQ {
+		return true
+	}
+	s.timerMu.Lock()
+	_, inTimer := s.timers[insID]
+	s.timerMu.Unlock()
+	return inTimer
+}
+
 // ===== 失败转移 reaper =====
 //
 // worker 收到任务后异步执行并回报。若 worker 崩溃/网络分区/静默死亡,实例会永久停在
@@ -822,14 +1036,14 @@ func (s *Scheduler) RunInstanceReaper(ctx context.Context, reg *workerreg.Regist
 }
 
 // loadJobs 批量预加载给定实例集合涉及的 job(map[jobID]*Job),供 reaper/retry 消除逐实例
-// Job.Get 的 N+1 查询。加载失败返回空 map(调用方按 nil job 兜底为"job 不存在")。
-func (s *Scheduler) loadJobs(list []domain.Instance) map[int64]*domain.Job {
+// Job.Get 的 N+1 查询。DB 查询出错必须返回 error,避免调用方把瞬时故障误判为"job 不存在"而批量杀实例。
+func (s *Scheduler) loadJobs(list []domain.Instance) (map[int64]*domain.Job, error) {
 	ids := make(map[int64]struct{}, len(list))
 	for i := range list {
 		ids[list[i].JobID] = struct{}{}
 	}
 	if len(ids) == 0 {
-		return nil
+		return map[int64]*domain.Job{}, nil
 	}
 	flat := make([]int64, 0, len(ids))
 	for id := range ids {
@@ -838,16 +1052,17 @@ func (s *Scheduler) loadJobs(list []domain.Instance) map[int64]*domain.Job {
 	jobs, err := s.store.Job.ListByIDs(flat)
 	if err != nil {
 		s.log.Error("批量加载 job 失败", "err", err)
-		return nil
+		return nil, err
 	}
 	m := make(map[int64]*domain.Job, len(jobs))
 	for i := range jobs {
 		m[jobs[i].ID] = &jobs[i]
 	}
-	return m
+	return m, nil
 }
 
 func (s *Scheduler) reapOnce(reg *workerreg.Registry) {
+	now := time.Now()
 	// 1. 扫描 waiting_receive/running 卡死实例
 	list, err := s.store.Instance.ListGeneralizedActive(time.Time{}, s.limit)
 	if err != nil {
@@ -855,8 +1070,10 @@ func (s *Scheduler) reapOnce(reg *workerreg.Registry) {
 		return
 	}
 	if len(list) > 0 {
-		jobs := s.loadJobs(list) // 批量预加载,消除 N+1
-		now := time.Now()
+		jobs, err := s.loadJobs(list) // 批量预加载,消除 N+1
+		if err != nil {
+			return // DB 瞬时故障:宁可跳过本轮也不误杀活跃实例
+		}
 		for i := range list {
 			ins := list[i]
 			job := jobs[ins.JobID]
@@ -871,21 +1088,30 @@ func (s *Scheduler) reapOnce(reg *workerreg.Registry) {
 	}
 
 	// 2. 扫描 worker 无法处理已解绑的实例(queued 且 worker_address=null 且超 30s)
-	unboundList, err := s.store.Instance.ListUnboundQueued(30 * time.Second)
-	if err != nil {
-		s.log.Error("reaper 扫描解绑实例失败", "err", err)
-		return
-	}
-	if len(unboundList) > 0 {
-		unboundJobs := s.loadJobs(unboundList)
-		for i := range unboundList {
-			ins := unboundList[i]
-			job := unboundJobs[ins.JobID]
-			if job == nil {
-				s.finalizeReaped(&ins, domain.StatusFailed, "job 不存在,失败转移", nil)
-				continue
+	// warmup 期、无在线 worker 等待中或仍在内存排队/退避 timer 中的实例跳过,防误杀等待 worker 上线的实例。
+	if !s.inWarmup(now) {
+		unboundList, err := s.store.Instance.ListUnboundQueued(30 * time.Second)
+		if err != nil {
+			s.log.Error("reaper 扫描解绑实例失败", "err", err)
+			return
+		}
+		if len(unboundList) > 0 {
+			unboundJobs, err := s.loadJobs(unboundList)
+			if err != nil {
+				return
 			}
-			s.finalizeReaped(&ins, domain.StatusFailed, "worker 无法处理已解绑", job)
+			for i := range unboundList {
+				ins := unboundList[i]
+				if s.isQueuedInMemory(ins.ID) {
+					continue // 正在内存 pq/退避 timer 等待派发(如无在线 worker 退避/重启恢复),不误杀
+				}
+				job := unboundJobs[ins.JobID]
+				if job == nil {
+					s.finalizeReaped(&ins, domain.StatusFailed, "job 不存在,失败转移", nil)
+					continue
+				}
+				s.finalizeReaped(&ins, domain.StatusFailed, "worker 无法处理已解绑", job)
+			}
 		}
 	}
 
@@ -910,7 +1136,10 @@ func (s *Scheduler) skipOverdueQueued(now time.Time) {
 	if len(list) == 0 {
 		return
 	}
-	jobs := s.loadJobs(list) // 批量预加载,消除 N+1
+	jobs, err := s.loadJobs(list) // 批量预加载,消除 N+1
+	if err != nil {
+		return
+	}
 	for i := range list {
 		ins := list[i]
 		job := jobs[ins.JobID]
@@ -952,6 +1181,7 @@ func (s *Scheduler) finalizeReaped(ins *domain.Instance, status, reason string, 
 	s.appendLogRaw(ins, "REAP", "error", "失败转移("+status+"): "+reason)
 	s.ReleaseInFlight(ins.ID)
 	s.scheduleRetry(ins, job)
+	s.OnInstanceTerminal(ins)
 }
 
 // stallReason 判定实例是否卡死。返回 (卡死原因, 应置终态);reason 空串=未卡死(status 亦为空)。
@@ -982,13 +1212,17 @@ func (s *Scheduler) stallReason(ins *domain.Instance, job *domain.Job, reg *work
 	// running 已确认 worker 在执行,走下面的执行超时(TimeoutSec)。warmup 内跳过(同失联判定,避免重启
 	// 误杀:重启后 worker 可能正补报重启前 pending 的 running)。receiveTimeout<=0 关闭(兼容不报 running 的旧 worker)。
 	// 这是"worker 繁忙但心跳正常"卡死场景的核心兜底:不再干等满整个 TimeoutSec,超 receiveTimeout 即 failed 重派。
+	refTime := ins.TriggerTime
+	if ins.StartTime != nil {
+		refTime = *ins.StartTime
+	}
 	if !s.inWarmup(now) && ins.Status == domain.StatusWaitingReceive &&
-		s.receiveTimeout > 0 && ins.StartTime != nil &&
-		now.Sub(*ins.StartTime) > s.receiveTimeout {
+		s.receiveTimeout > 0 && !refTime.IsZero() &&
+		now.Sub(refTime) > s.receiveTimeout {
 		return "worker 接收超时(>" + strconv.Itoa(int(s.receiveTimeout.Seconds())) + "s 未进入 running)", domain.StatusFailed
 	}
-	if job.TimeoutSec > 0 && ins.StartTime != nil {
-		if now.Sub(*ins.StartTime) > time.Duration(job.TimeoutSec)*time.Second {
+	if job.TimeoutSec > 0 && !refTime.IsZero() {
+		if now.Sub(refTime) > time.Duration(job.TimeoutSec)*time.Second {
 			return "实例执行超时(>" + strconv.Itoa(job.TimeoutSec) + "s)", domain.StatusTimeout
 		}
 	}
@@ -1012,6 +1246,9 @@ func (s *Scheduler) RunRetryPump(ctx context.Context) {
 }
 
 func (s *Scheduler) retryOnce(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	list, err := s.store.Instance.ListRetryDue(time.Now(), s.limit)
 	if err != nil {
 		s.log.Error("retry 扫描失败", "err", err)
@@ -1020,8 +1257,14 @@ func (s *Scheduler) retryOnce(ctx context.Context) {
 	if len(list) == 0 {
 		return
 	}
-	jobs := s.loadJobs(list) // 批量预加载,消除 N+1
+	jobs, err := s.loadJobs(list) // 批量预加载,消除 N+1
+	if err != nil {
+		return
+	}
 	for i := range list {
+		if ctx.Err() != nil {
+			return
+		}
 		ins := list[i]
 		got, err := s.store.Instance.ClearNextRetryTime(ins.ID) // 原子去重
 		if err != nil || !got {
@@ -1068,8 +1311,11 @@ func (s *Scheduler) retryInstance(ctx context.Context, job *domain.Job, orig *do
 		CallbackHeaders:   orig.CallbackHeaders,
 	}
 	if err := s.store.Instance.CreateWithCallback(retryIns, s.cbBuild(job, domain.StatusQueued)); err != nil {
-		s.log.Error("创建重试实例失败", "orig", orig.ID, "err", err)
+		s.log.Error("创建重试实例失败,回滚 next_retry_time 留待下轮重试", "orig", orig.ID, "err", err)
 		s.releaseByJob(job.ID)
+		if rerr := s.store.Instance.SetNextRetryTime(orig.ID, time.Now().Add(time.Second)); rerr != nil {
+			s.log.Error("回滚 next_retry_time 失败", "orig", orig.ID, "err", rerr)
+		}
 		return
 	}
 	s.appendLogRaw(retryIns, "RETRY", "info",
@@ -1169,7 +1415,7 @@ func parseJitterRange(s string) (min, max float64, ok bool) {
 	}
 	if !strings.Contains(s, ":") {
 		v, err := strconv.ParseFloat(s, 64)
-		if err != nil || v <= 0 {
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
 			return 0, 0, false
 		}
 		return v, v, true
@@ -1177,7 +1423,7 @@ func parseJitterRange(s string) (min, max float64, ok bool) {
 	parts := strings.SplitN(s, ":", 2)
 	min, err1 := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
 	max, err2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
-	if err1 != nil || err2 != nil || min <= 0 || max < min {
+	if err1 != nil || err2 != nil || math.IsNaN(min) || math.IsNaN(max) || math.IsInf(min, 0) || math.IsInf(max, 0) || min <= 0 || max < min {
 		return 0, 0, false
 	}
 	return min, max, true
@@ -1251,6 +1497,11 @@ func (s *Scheduler) dispatchToWorker(ctx context.Context, job *domain.Job, ins *
 	}
 	s.appendLogRaw(ins, "DISPATCH", "info", prefix+"到 worker "+addr)
 	if err := s.executor.Send(ctx, addr, protocol, job, ins); err != nil {
+		if ctx.Err() != nil {
+			// 优雅关闭取消了在飞派发:不把实例误标 failed/消耗重试,交由重启后 reaper/恢复接管。
+			s.releaseByInstance(ins.ID)
+			return dispatchFailed
+		}
 		s.failDispatch(ins, job, prefix, err.Error())
 		return dispatchFailed
 	}
@@ -1275,7 +1526,7 @@ func (s *Scheduler) requeueAfterNoWorker(ins *domain.Instance, job *domain.Job, 
 	} else {
 		s.log.Warn("无 worker requeue 刷新实例失败,用回退 priority", "instance_id", ins.ID, "err", err)
 	}
-	time.AfterFunc(noWorkerBackoff, func() { s.pushPending(ins, job, priority) })
+	s.scheduleTimer(ins.ID, noWorkerBackoff, func() { s.pushPending(ins, job, priority) })
 }
 
 // failDispatch 派发失败统一善后:标记 failed(清 worker 绑定)+ 记 STATUS 日志 + 释放槽 + 衔接重试。
@@ -1293,6 +1544,7 @@ func (s *Scheduler) failDispatch(ins *domain.Instance, job *domain.Job, prefix, 
 	// (如 worker 在 Send 失败前已回报 success),不应给一个已终态实例排重试(留脏 next_retry_time)。
 	if rows > 0 {
 		s.scheduleRetry(ins, job)
+		s.OnInstanceTerminal(ins)
 	}
 }
 

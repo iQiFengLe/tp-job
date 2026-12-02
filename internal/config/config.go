@@ -160,15 +160,15 @@ func (c *Config) applyEnv() {
 	}
 }
 
-// applyDefaults 填充缺失配置的默认值
+// applyDefaults 填充缺失/非法非正配置的默认值
 func (c *Config) applyDefaults() {
-	if c.Server.Port == 0 {
+	if c.Server.Port <= 0 {
 		c.Server.Port = 8080
 	}
 	if c.Server.Mode == "" {
 		c.Server.Mode = "debug"
 	}
-	if c.Server.MaxRequestBodyMB == 0 {
+	if c.Server.MaxRequestBodyMB <= 0 {
 		c.Server.MaxRequestBodyMB = 2
 	}
 	if c.Database.Driver == "" {
@@ -177,13 +177,13 @@ func (c *Config) applyDefaults() {
 	if c.Database.SQLite.Path == "" {
 		c.Database.SQLite.Path = "./data/tp-job.db"
 	}
-	if c.Database.SQLite.MaxOpenConns == 0 {
+	if c.Database.SQLite.MaxOpenConns <= 0 {
 		c.Database.SQLite.MaxOpenConns = 8
 	}
-	if c.Database.MySQL.MaxOpenConns == 0 {
+	if c.Database.MySQL.MaxOpenConns <= 0 {
 		c.Database.MySQL.MaxOpenConns = 50
 	}
-	if c.Database.MySQL.MaxIdleConns == 0 {
+	if c.Database.MySQL.MaxIdleConns <= 0 {
 		c.Database.MySQL.MaxIdleConns = 10
 	}
 	if c.Log.Level == "" {
@@ -195,52 +195,72 @@ func (c *Config) applyDefaults() {
 	if c.Log.FileName == "" {
 		c.Log.FileName = "tp-job.log"
 	}
-	if c.Log.MaxSizeMB == 0 {
+	if c.Log.MaxSizeMB <= 0 {
 		c.Log.MaxSizeMB = 100
 	}
-	if c.Log.MaxBackups == 0 {
+	if c.Log.MaxBackups <= 0 {
 		c.Log.MaxBackups = 10
 	}
-	if c.Log.MaxAgeDays == 0 {
+	if c.Log.MaxAgeDays <= 0 {
 		c.Log.MaxAgeDays = 30
 	}
 	if c.Log.InstanceRetentionDays == 0 {
 		c.Log.InstanceRetentionDays = 90
 	}
-	if c.Scheduler.IntervalMs == 0 {
+	if c.Scheduler.IntervalMs <= 0 {
 		c.Scheduler.IntervalMs = 1000
 	}
-	if c.Scheduler.Callback.MaxAttempts == 0 {
+	if c.Scheduler.Callback.MaxAttempts <= 0 {
 		c.Scheduler.Callback.MaxAttempts = 8
 	}
-	if c.Scheduler.Callback.BackoffBaseSec == 0 {
+	if c.Scheduler.Callback.BackoffBaseSec <= 0 {
 		c.Scheduler.Callback.BackoffBaseSec = 10
 	}
-	if c.Scheduler.Callback.BackoffMaxSec == 0 {
+	if c.Scheduler.Callback.BackoffMaxSec <= 0 {
 		c.Scheduler.Callback.BackoffMaxSec = 3600
 	}
-	if c.Scheduler.Callback.TimeoutSec == 0 {
+	if c.Scheduler.Callback.TimeoutSec <= 0 {
 		c.Scheduler.Callback.TimeoutSec = 10
 	}
 	if c.Scheduler.Callback.RetentionDays == 0 {
 		c.Scheduler.Callback.RetentionDays = 7
 	}
-	if c.Worker.TimeoutSeconds == 0 {
+	if c.Worker.TimeoutSeconds <= 0 {
 		c.Worker.TimeoutSeconds = 600
 	}
-	if c.Worker.WarmupSeconds == 0 {
+	if c.Worker.WarmupSeconds <= 0 {
 		c.Worker.WarmupSeconds = 30
 	}
 	if c.Worker.ReceiveTimeoutSeconds == nil {
 		v := 60 // 未配置→默认 60s;用户显式配 0(*int 非 nil)保留为 0=关闭,兼容不报 running 的旧 worker
 		c.Worker.ReceiveTimeoutSeconds = &v
 	}
-	if c.Auth.Session.TTLSeconds == 0 {
+	if c.Auth.Session.TTLSeconds <= 0 {
 		c.Auth.Session.TTLSeconds = 86400
 	}
 	if c.Pprof.Listen == "" {
 		c.Pprof.Listen = "127.0.0.1:6060"
 	}
+}
+
+// Validate 全局配置安全与合法性校验(在 CLI flag 覆盖之后调用)。
+func (c *Config) Validate() error {
+	switch c.Server.Mode {
+	case "debug", "release", "test":
+	default:
+		return fmt.Errorf("非法 server.mode %q(允许值: debug | release | test)", c.Server.Mode)
+	}
+	if c.Server.Port < 1 || c.Server.Port > 65535 {
+		return fmt.Errorf("非法 server.port %d(允许范围: 1~65535)", c.Server.Port)
+	}
+	release := c.Server.Mode == "release"
+	if err := c.Auth.Validate(release); err != nil {
+		return err
+	}
+	if release && c.Debug.AutoLogin {
+		return errors.New("release 模式禁止启用 debug.auto_login(匿名管理员登录仅限本地开发)")
+	}
+	return nil
 }
 
 // Validate 登录安全校验。管理员账户已入库(首次 seed admin/admin123,无空账户/弱口令裸奔风险),

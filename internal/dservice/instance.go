@@ -121,8 +121,22 @@ func (s *InstanceService) ReportStatusWithProgress(id int64, status, result stri
 		}
 		s.logStatus(ins, level, fmt.Sprintf("状态变迁 %s→%s result=%s", oldStatus, status, truncate(result, 80)))
 	}
+	if rows > 0 && status == domain.StatusQueued && oldStatus != domain.StatusQueued {
+		// worker 主动解绑(WAITING_DISPATCH=1 → queued):立即释放任务槽与 worker 在飞计数;
+		// 手动触发实例已从内存 pq 弹出且不被 ListUnboundQueued 回收,必须重新入队防止永久滞留。
+		s.sch.ReleaseInFlight(id)
+		if ins.TriggerType == "manual" {
+			s.sch.RequeueUnbound(ins)
+		}
+	}
 	if domain.StatusTerminal(status) {
 		s.sch.ReleaseInFlight(id)
+		if rows > 0 {
+			if domain.StatusRetryable(status) {
+				s.sch.ScheduleRetry(ins, nil)
+			}
+			s.sch.OnInstanceTerminal(ins)
+		}
 	}
 	return nil
 }
@@ -204,13 +218,15 @@ func (s *InstanceService) SetStatus(id int64, status, result string) error {
 // 槽将永久泄漏、永久拉低 job 的 MaxConcurrency——临时超限(可自愈)远优于永久泄漏。
 func (s *InstanceService) Stop(id int64) error {
 	cb := s.statusCallback(id, domain.StatusStopped, "OpenAPI stop")
-	rows, err := s.st.Instance.SetStatusWithCallback(id, domain.StatusStopped, "OpenAPI stop", cb)
+	// 走终态守护(UpdateResultWithCallback):禁止覆盖已完成的终态实例,且未启回调时也返回真实 rows。
+	rows, err := s.st.Instance.UpdateResultWithCallback(id, domain.StatusStopped, "OpenAPI stop", cb)
 	if err != nil {
 		return err
 	}
 	if rows > 0 {
 		if ins, e := s.st.Instance.Get(id); e == nil {
 			s.logStatus(ins, "warn", "管理员停止→stopped")
+			s.sch.OnInstanceTerminal(ins)
 		}
 	}
 	s.sch.ReleaseInFlight(id)
@@ -220,13 +236,14 @@ func (s *InstanceService) Stop(id int64) error {
 // Cancel 标记实例 canceled 并释放其并发槽(供 OpenAPI cancelInstance)。语义/限制同 Stop,见其注释。
 func (s *InstanceService) Cancel(id int64) error {
 	cb := s.statusCallback(id, domain.StatusCanceled, "OpenAPI cancel")
-	rows, err := s.st.Instance.SetStatusWithCallback(id, domain.StatusCanceled, "OpenAPI cancel", cb)
+	rows, err := s.st.Instance.UpdateResultWithCallback(id, domain.StatusCanceled, "OpenAPI cancel", cb)
 	if err != nil {
 		return err
 	}
 	if rows > 0 {
 		if ins, e := s.st.Instance.Get(id); e == nil {
 			s.logStatus(ins, "warn", "管理员取消→canceled")
+			s.sch.OnInstanceTerminal(ins)
 		}
 	}
 	s.sch.ReleaseInFlight(id)
@@ -245,10 +262,20 @@ func (s *InstanceService) Retry(id int64) error {
 	}
 	job, err := s.st.Job.Get(ins.AppID, ins.JobID)
 	if err != nil {
-		return errors.New("job 不存在,无法重试")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("%w: job 不存在,无法重试", ErrJobNotFound)
+		}
+		return err
 	}
 	if job.RetryCount <= 0 || ins.RetryIndex >= job.RetryCount {
 		return fmt.Errorf("%w: 实例无重试余力(retry_index=%d, retry_count=%d)", ErrInstanceNotRetryable, ins.RetryIndex, job.RetryCount)
+	}
+	exists, err := s.st.Instance.ExistsRetryChild(domain.RootOf(ins), int64(ins.RetryIndex+1))
+	if err != nil {
+		return err
+	}
+	if exists {
+		return fmt.Errorf("%w: 该实例已存在重试实例(retry_index=%d)", ErrInstanceNotRetryable, ins.RetryIndex+1)
 	}
 	return s.st.Instance.SetNextRetryTime(id, time.Now())
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"tp-job/internal/config"
 	"tp-job/internal/domain"
@@ -85,6 +86,19 @@ type jobSnapshot struct {
 	Tag  string `json:"tag,omitempty"`
 }
 
+const maxCallbackPayloadBytes = 64000
+
+func trimUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes || maxBytes <= 0 {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 // BuildCallback 构造一条回调记录(payload 与 headers 均在事件瞬间快照)。callbackURL 为空/nil 入参返回 nil。
 // 状态变更事件下 payload.Instance.Status 用 eventStatus;进度事件(eventStatus="progress")保留 ins.Status 真实状态。
 // Headers 由 job 默认回调头与实例级覆盖头合并后快照存入 Callback.Headers。
@@ -113,6 +127,30 @@ func BuildCallback(ins *domain.Instance, job *domain.Job, eventStatus, callbackU
 	if err != nil {
 		return nil
 	}
+	// 保护 MySQL TEXT(65,535 字节):JSON 转义可能使 payload 超过 TEXT 上限,按需截断 Result/ProgressMessage 重编。
+	if len(b) > maxCallbackPayloadBytes {
+		excess := len(b) - maxCallbackPayloadBytes + 1024
+		if len(payload.Instance.Result) > 0 {
+			keep := len(payload.Instance.Result) - excess
+			if keep < 0 {
+				keep = 0
+			}
+			payload.Instance.Result = trimUTF8Bytes(payload.Instance.Result, keep)
+		}
+		if b2, err2 := json.Marshal(payload); err2 == nil {
+			b = b2
+		}
+		if len(b) > maxCallbackPayloadBytes && len(payload.Instance.ProgressMessage) > 0 {
+			keep := len(payload.Instance.ProgressMessage) - (len(b) - maxCallbackPayloadBytes + 1024)
+			if keep < 0 {
+				keep = 0
+			}
+			payload.Instance.ProgressMessage = trimUTF8Bytes(payload.Instance.ProgressMessage, keep)
+			if b2, err2 := json.Marshal(payload); err2 == nil {
+				b = b2
+			}
+		}
+	}
 	mergedHeaders := domain.MergeCallbackHeaders(job.ParseOptions().CallbackHeaders, ins.ParseCallbackHeaders())
 	now := time.Now()
 	return &domain.Callback{
@@ -136,9 +174,15 @@ func BuildCallback(ins *domain.Instance, job *domain.Job, eventStatus, callbackU
 // worker 地址与 callback URL 的可信性由部署侧网络隔离保证(/server/*、/worker/* 无鉴权),
 // 此处仅设连接超时,不做来源限制。
 func NewDialTransport(dialTimeout time.Duration) *http.Transport {
+	if dialTimeout <= 0 {
+		dialTimeout = 10 * time.Second
+	}
 	dialer := &net.Dialer{Timeout: dialTimeout}
 	return &http.Transport{
-		DialContext: dialer.DialContext,
+		DialContext:         dialer.DialContext,
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
 	}
 }
 
@@ -162,11 +206,29 @@ type CallbackPump struct {
 // NewCallbackPump 构造。client 应使用 NewDialTransport + 禁重定向(CheckRedirect)。
 // retention 从 cfg.RetentionDays 派生(<=0 不启用清理)。
 func NewCallbackPump(st *repository.Store, client *http.Client, interval time.Duration, cfg config.CallbackCfg, log *slog.Logger) *CallbackPump {
+	if interval <= 0 {
+		interval = time.Second
+	}
+	maxAtt := cfg.MaxAttempts
+	if maxAtt <= 0 {
+		maxAtt = 1
+	}
+	backBase := time.Duration(cfg.BackoffBaseSec) * time.Second
+	if backBase <= 0 {
+		backBase = time.Second
+	}
+	backMax := time.Duration(cfg.BackoffMaxSec) * time.Second
+	if backMax < backBase {
+		backMax = backBase
+	}
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	return &CallbackPump{
 		store: st, client: client, interval: interval, limit: 500,
-		maxAtt:    cfg.MaxAttempts,
-		backBase:  time.Duration(cfg.BackoffBaseSec) * time.Second,
-		backMax:   time.Duration(cfg.BackoffMaxSec) * time.Second,
+		maxAtt:    maxAtt,
+		backBase:  backBase,
+		backMax:   backMax,
 		retention: time.Duration(cfg.RetentionDays) * 24 * time.Hour,
 		log:       log,
 	}
@@ -195,12 +257,22 @@ func (p *CallbackPump) Start(ctx context.Context) {
 	}
 }
 
-// runSupervised 执行 fn:正常返回 true;panic 时 recover+log+1s 退避后返回 false(供重启决策)。
+// runSupervised 执行 fn:正常返回 true;panic 时 recover+log+1s 退避后返回 false(供重启决策);
+// ctx 已取消时不再重启,避免关闭期陷入 panic 死循环。
 func (p *CallbackPump) runSupervised(ctx context.Context, fn func(context.Context)) (ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
+			if ctx.Err() != nil {
+				p.log.Error("callback 循环关闭期 panic,停止重启", "panic", r)
+				ok = true
+				return
+			}
 			p.log.Error("callback 循环 panic,1s 后重启", "panic", r)
-			time.Sleep(time.Second)
+			select {
+			case <-ctx.Done():
+				ok = true
+			case <-time.After(time.Second):
+			}
 		} else {
 			ok = true
 		}
@@ -214,6 +286,9 @@ func (p *CallbackPump) Wait() { p.wg.Wait() }
 // sweepLoop 周期清理已终态(sent/dead)的回调记录。按 retention/2 周期清扫(最小 1h,避免高频删除);
 // PurgeOld 内部限定 state IN (sent,dead),pending 永不删(未投递回调不丢)。
 func (p *CallbackPump) sweepLoop(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	interval := p.retention / 2
 	if interval < time.Hour {
 		interval = time.Hour
@@ -261,28 +336,32 @@ func (p *CallbackPump) run(ctx context.Context) {
 }
 
 func (p *CallbackPump) once(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	list, err := p.store.Callback.ListDue(time.Now(), p.limit)
 	if err != nil {
 		p.log.Error("callback 扫描失败", "err", err)
 		return
 	}
 	for i := range list {
+		if ctx.Err() != nil {
+			return // 优雅关闭:不把剩余未投递记录误计为失败/退避/dead
+		}
 		cb := list[i]
 		if err := p.send(ctx, &cb); err != nil {
+			if ctx.Err() != nil {
+				return // 优雅关闭取消了在飞请求:保持 pending 留待下次启动投递
+			}
 			p.handleFail(&cb, err)
 			continue
 		}
-		// send 已成功(对端收到)。先乐观持久化 attempt+1 + 退避 next_retry_at;达 maxAtt 时 markProgress
-		// 会 MarkDead 终止并返回 true——此时必须跳过 MarkSent:MarkSent 的 WHERE 仅 id=? 无 state 守卫,
-		// 紧跟在 MarkDead 之后调用会把 dead 改回 sent,使"已达上限放弃投递"的记录被误标投递成功。
-		// 正常路径(未达上限)markProgress 推进退避后返回 false,继续 MarkSent 收尾;MarkSent 失败(DB 瞬时故障)
-		// 时 cb 仍 pending + 退避,下轮 ListDue 按退避重投,attempt 受 maxAtt 约束可达 dead 终止——避免旧版
-		// "MarkSent 失败→handleFail→MarkRetry 也失败"时 attempt 永不增长、DB 抖动下已投递成功的回调被无限重投。
-		if p.markProgress(&cb) {
-			continue // 已 MarkDead(达上限),不再 MarkSent
-		}
+		// send 已成功(对端返回 2xx):先直接 MarkSent(单次写库,且第 maxAtt 次成功也正确标 sent)。
+		// 仅当 MarkSent 因 DB 故障失败时,才走 markProgress 推进 attempt+1 + 退避(或达上限 MarkDead),
+		// 避免 DB 抖动下无限重投,同时杜绝"最后一次尝试 HTTP 200 却被误标 dead"。
 		if err := p.store.Callback.MarkSent(cb.ID); err != nil {
-			p.log.Warn("callback MarkSent 记账失败(已乐观推进退避,下轮按退避重投)", "id", cb.ID, "err", err)
+			p.log.Warn("callback MarkSent 记账失败,尝试推进退避", "id", cb.ID, "err", err)
+			p.markProgress(&cb)
 		}
 	}
 }

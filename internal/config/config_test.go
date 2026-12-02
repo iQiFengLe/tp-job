@@ -82,3 +82,26 @@ func TestValidateReleaseRequiresLoginRateLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigValidateAndNegativeDefaults(t *testing.T) {
+	var cfg Config
+	cfg.Server.Port = -1
+	cfg.Scheduler.IntervalMs = -100
+	cfg.applyDefaults()
+	if cfg.Server.Port != 8080 || cfg.Scheduler.IntervalMs != 1000 {
+		t.Fatalf("负数配置应回退默认: port=%d interval=%d", cfg.Server.Port, cfg.Scheduler.IntervalMs)
+	}
+
+	cfg.Server.Mode = "release"
+	cfg.Auth.Login.MaxAttemptsPerMin = 10
+	cfg.Debug.AutoLogin = true
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("release 模式开启 debug.auto_login 应拒绝启动")
+	}
+
+	cfg.Debug.AutoLogin = false
+	cfg.Server.Mode = "Release"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("非法 server.mode 应拒绝启动")
+	}
+}

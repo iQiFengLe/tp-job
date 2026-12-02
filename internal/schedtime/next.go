@@ -41,10 +41,18 @@ func ValidateCron(expr string) error {
 // 对齐,确保业务时区(如 Asia/Shanghai)写入的"9 点"按本地时区触发。
 // 无未来触发(如 Quartz 一次性 cron 已过期)→ 返回 error,调用方据此置 next_run=nil。
 func NextCron(expr string, from time.Time) (time.Time, error) {
-	if sch, err := defaultParser.Parse(expr); err == nil {
-		return sch.Next(from), nil
+	loc := from.Location()
+	if loc == nil {
+		loc = time.Local
 	}
-	trigger, err := quartz.NewCronTriggerWithLoc(expr, time.Local)
+	if sch, err := defaultParser.Parse(expr); err == nil {
+		n := sch.Next(from)
+		if n.IsZero() {
+			return time.Time{}, fmt.Errorf("cron %q 无未来触发时间: %w", expr, ErrNoFutureTrigger)
+		}
+		return n, nil
+	}
+	trigger, err := quartz.NewCronTriggerWithLoc(expr, loc)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("非法 cron 表达式 %q: %w", expr, err)
 	}
@@ -53,8 +61,13 @@ func NextCron(expr string, from time.Time) (time.Time, error) {
 		// 已过期的一次性 cron:合法但无未来触发。末位 %w 包 ErrNoFutureTrigger,调用方据此与语法非法区分。
 		return time.Time{}, fmt.Errorf("cron %q 无未来触发时间(%v): %w", expr, err, ErrNoFutureTrigger)
 	}
-	return time.Unix(0, nextNs).In(time.Local), nil
+	return time.Unix(0, nextNs).In(loc), nil
 }
+
+const (
+	maxIntervalMS  = int64(365 * 24 * time.Hour / time.Millisecond)
+	maxIntervalSec = int64(365 * 24 * time.Hour / time.Second)
+)
 
 // NextByKind 按统一 ScheduleKind 计算下次执行时间(domain 模型用)。
 //   - cron:标准 5 段表达式(或 Quartz 6/7 段,见 ValidateCron)
@@ -78,23 +91,22 @@ func NextByKind(kind, expr string, from time.Time) (*time.Time, error) {
 		if err != nil || ms <= 0 {
 			return nil, fmt.Errorf("%s 表达式必须是正整数毫秒", kind)
 		}
-		d := time.Duration(ms) * time.Millisecond
-		// 防溢出:ms 极大时 Duration(ms)*Millisecond 可能溢出 int64 变负 → next 变过去时间 → 每 tick 触发的暴走 job。
-		// 上限 1 年,杜绝极端配置。
-		if d <= 0 || d > 365*24*time.Hour {
+		// 乘法前先检查上限,防止极大 int64 乘 Millisecond 回绕成小正数绕过校验。
+		if ms > maxIntervalMS {
 			return nil, fmt.Errorf("%s 表达式超出合理范围(0~1年)", kind)
 		}
+		d := time.Duration(ms) * time.Millisecond
 		n := from.Add(d)
 		return &n, nil
 	case "delay":
-		sec, err := strconv.Atoi(expr)
+		sec, err := strconv.ParseInt(expr, 10, 64)
 		if err != nil || sec <= 0 {
 			return nil, fmt.Errorf("delay 表达式必须是正整数秒")
 		}
-		d := time.Duration(sec) * time.Second
-		if d <= 0 || d > 365*24*time.Hour {
+		if sec > maxIntervalSec {
 			return nil, fmt.Errorf("delay 表达式超出合理范围(0~1年)")
 		}
+		d := time.Duration(sec) * time.Second
 		n := from.Add(d)
 		return &n, nil
 	case "run_at":
@@ -108,6 +120,10 @@ func NextByKind(kind, expr string, from time.Time) (*time.Time, error) {
 		if !tm.After(from) {
 			// 已过期的合法一次性定时:与过期一次性 cron 同语义——允许保存,next_run=nil 不触发。
 			return nil, fmt.Errorf("run_at %q 已过期,无未来触发时间: %w", expr, ErrNoFutureTrigger)
+		}
+		// 统一转成 from 所在时区(通常为 time.Local),避免 SQLite 按混合偏移文本字典序比较出错。
+		if loc := from.Location(); loc != nil {
+			tm = tm.In(loc)
 		}
 		return &tm, nil
 	case "api", "":

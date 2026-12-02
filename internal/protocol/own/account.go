@@ -100,6 +100,9 @@ func (d Deps) changePassword(c *gin.Context) {
 		fail(c, accountStatus(err), err.Error())
 		return
 	}
+	if d.Auth != nil {
+		d.Auth.DeleteByUserIDExcept(sess.UserID, sess.Token)
+	}
 	ok(c, gin.H{"id": sess.UserID})
 }
 

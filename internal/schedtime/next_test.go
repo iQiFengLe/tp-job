@@ -126,3 +126,18 @@ func TestNextByKindRunAt(t *testing.T) {
 		}
 	}
 }
+
+func TestNextCronImpossibleDateAndIntervalOverflow(t *testing.T) {
+	now := time.Now()
+	// 2 月 31 日无未来触发,不得返回零值 0001-01-01
+	if n, err := NextCron("0 0 31 2 *", now); !errors.Is(err, ErrNoFutureTrigger) || !n.IsZero() {
+		t.Fatalf("不可能日期应返 ErrNoFutureTrigger, got next=%v err=%v", n, err)
+	}
+	// 极大数乘法回绕攻击必须拒绝
+	if _, err := NextByKind("fix_rate", "18446744073710", now); err == nil {
+		t.Fatal("fix_rate 溢出回绕值应拒绝")
+	}
+	if _, err := NextByKind("delay", "18446744074", now); err == nil {
+		t.Fatal("delay 溢出回绕值应拒绝")
+	}
+}

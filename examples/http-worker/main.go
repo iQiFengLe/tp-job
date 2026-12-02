@@ -20,11 +20,16 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"runtime"
+	"strings"
 	"time"
 )
+
+var httpClient = &http.Client{Timeout: 10 * time.Second}
 
 func main() {
 	server := flag.String("server", "http://127.0.0.1:8080", "调度服务地址")
@@ -35,16 +40,28 @@ func main() {
 	heartbeat := flag.Duration("heartbeat", 10*time.Second, "心跳周期")
 	flag.Parse()
 
-	workerAddr := *advertise
+	serverURL := strings.TrimRight(strings.TrimSpace(*server), "/")
+	hbInterval := *heartbeat
+	if hbInterval <= 0 {
+		hbInterval = 10 * time.Second
+	}
+	workerAddr := strings.TrimSpace(*advertise)
 	if workerAddr == "" {
-		workerAddr = "127.0.0.1" + *addr // 本地联调:服务端与 worker 同机
+		host, port, err := net.SplitHostPort(*addr)
+		if err != nil {
+			log.Fatalf("非法 -addr %q: %v", *addr, err)
+		}
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			host = "127.0.0.1"
+		}
+		workerAddr = net.JoinHostPort(host, port)
 	}
 
 	// 1. 心跳上报(后台)
 	go func() {
-		ticker := time.NewTicker(*heartbeat)
+		ticker := time.NewTicker(hbInterval)
 		defer ticker.Stop()
-		beat := func() { postHeartbeat(*server, *app, workerAddr, *tags) }
+		beat := func() { postHeartbeat(serverURL, *app, workerAddr, *tags) }
 		beat() // 立即上报一次,缩短首次注册延迟
 		for range ticker.C {
 			beat()
@@ -54,11 +71,11 @@ func main() {
 	// 2. 本地 HTTP 服务:接收 /run 派发
 	mux := http.NewServeMux()
 	mux.HandleFunc("/run", func(w http.ResponseWriter, r *http.Request) {
-		runHandler(*server, workerAddr, w, r)
+		runHandler(serverURL, workerAddr, w, r)
 	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 
-	log.Printf("worker 启动: app=%s addr=%s(advertise=%s) server=%s tags=%q", *app, *addr, workerAddr, *server, *tags)
+	log.Printf("worker 启动: app=%s addr=%s(advertise=%s) server=%s tags=%q", *app, *addr, workerAddr, serverURL, *tags)
 	log.Fatal(http.ListenAndServe(*addr, mux))
 }
 
@@ -142,13 +159,9 @@ func postHeartbeat(server, app, addr, tags string) {
 
 func splitTags(s string) []string {
 	var out []string
-	start := 0
-	for i := 0; i <= len(s); i++ {
-		if i == len(s) || s[i] == ',' {
-			if i > start {
-				out = append(out, s[start:i])
-			}
-			start = i + 1
+	for _, part := range strings.Split(s, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			out = append(out, t)
 		}
 	}
 	return out
@@ -159,11 +172,14 @@ func postJSON(url string, body any) error {
 	if err != nil {
 		return err
 	}
-	resp, err := http.Post(url, "application/json", bytes.NewReader(b))
+	resp, err := httpClient.Post(url, "application/json", bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("%s -> %d", url, resp.StatusCode)
 	}

@@ -43,6 +43,14 @@ func computeNextRun(job *domain.Job) (*time.Time, error) {
 	return next, nil
 }
 
+func normalizeLocalPtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := t.In(time.Local)
+	return &v
+}
+
 // Create 校验 + 推算 NextRunTime + 落库。
 func (s *JobService) Create(job *domain.Job) error {
 	// 来源标识:未带来源的视为本系统自建(填 uuid + SELF)。同步导入的 job 已预设 from,不覆盖。
@@ -52,6 +60,8 @@ func (s *JobService) Create(job *domain.Job) error {
 	if job.FromType == "" {
 		job.FromType = "SELF"
 	}
+	job.StartTime = normalizeLocalPtr(job.StartTime)
+	job.EndTime = normalizeLocalPtr(job.EndTime)
 	if err := validateJob(job); err != nil {
 		return fmt.Errorf("%w: %v", ErrJobValidate, err)
 	}
@@ -59,7 +69,7 @@ func (s *JobService) Create(job *domain.Job) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrJobValidate, err)
 	}
-	job.NextRunTime = next
+	job.NextRunTime = normalizeLocalPtr(next)
 	// Enabled 无 DB default(见 domain.Job tag):Create 直接写入 Go 侧真实值,RETURNING 回写一致,
 	// 不再需要"Create 后补 Update 修正零值覆盖"的补丁。
 	if err := s.st.Job.Create(job); err != nil {
@@ -73,8 +83,32 @@ func validateJob(j *domain.Job) error {
 	if j.Name == "" {
 		return errors.New("name 不能为空")
 	}
+	if len(j.Name) > 128 {
+		return errors.New("name 长度不能超过 128 字节")
+	}
+	if len(j.Tag) > 128 {
+		return errors.New("tag 长度不能超过 128 字节")
+	}
+	if len(j.ScheduleExpr) > 128 {
+		return errors.New("schedule_expr 长度不能超过 128 字节")
+	}
+	if len(j.CallbackURL) > 512 {
+		return errors.New("callback_url 长度不能超过 512 字节")
+	}
 	if j.ExecuteType == "" {
 		j.ExecuteType = "http"
+	}
+	if j.ExecuteType != "http" {
+		return fmt.Errorf("非法 execute_type: %s", j.ExecuteType)
+	}
+	if j.TimeoutSec < 0 {
+		return errors.New("timeout_sec 不能为负数")
+	}
+	if j.RetryCount < 0 {
+		return errors.New("retry_count 不能为负数")
+	}
+	if j.RetryIntervalSec < 0 {
+		return errors.New("retry_interval_sec 不能为负数")
 	}
 	if j.MaxConcurrency < 1 {
 		j.MaxConcurrency = 1
@@ -128,11 +162,15 @@ func validateCallbackURL(raw string) error {
 	return nil
 }
 
-// Update 部分更新(指针字段)。调度相关字段(schedule_kind/schedule_expr/enabled)变化时
-// 重算 next_run_time——否则把 api 改 cron、启用 disabled job 等会因 next_run 未刷新而永不触发。
+// Update 部分更新(指针字段)。无条件校验 appID 归属(防跨应用越权)与完整字段合法性;
+// 调度相关字段(schedule_kind/schedule_expr/enabled/窗口)变化时重算 next_run_time。
 func (s *JobService) Update(appID, id int64, fields map[string]any) error {
 	if len(fields) == 0 {
 		return nil
+	}
+	cur, err := s.Get(appID, id)
+	if err != nil {
+		return err
 	}
 	if v, ok := fields["callback_url"]; ok {
 		raw, ok := v.(string)
@@ -143,35 +181,64 @@ func (s *JobService) Update(appID, id int64, fields map[string]any) error {
 			return fmt.Errorf("%w: %v", ErrJobValidate, err)
 		}
 	}
-	// 调度字段变化需重算 next_run;扩展选项变化需合并进 Options JSON——两者都要读现有 job,合并读一次。
-	if hasScheduleChange(fields) || hasOptionsChange(fields) {
-		cur, err := s.Get(appID, id)
-		if err != nil {
-			return err
-		}
-		if hasScheduleChange(fields) {
-			applyJobFields(cur, fields) // 合并待更新字段到 job 副本,据此重算与校验
-			if err := validateJob(cur); err != nil {
-				return fmt.Errorf("%w: %v", ErrJobValidate, err)
-			}
-			next, err := computeNextRun(cur)
-			if err != nil {
-				return fmt.Errorf("%w: %v", ErrJobValidate, err)
-			}
-			if next != nil {
-				fields["next_run_time"] = *next
-			} else {
-				fields["next_run_time"] = nil
-			}
-		}
-		if hasOptionsChange(fields) {
-			if err := mergeJobOpts(cur, fields); err != nil {
-				return fmt.Errorf("%w: %v", ErrJobValidate, err)
+	// 规范化窗口时间到 time.Local(防 SQLite 混合时区文本比较偏差)
+	for _, tk := range []string{"start_time", "end_time"} {
+		if v, ok := fields[tk]; ok {
+			switch tv := v.(type) {
+			case nil:
+				fields[tk] = (*time.Time)(nil)
+			case *time.Time:
+				fields[tk] = normalizeLocalPtr(tv)
+			case time.Time:
+				lv := tv.In(time.Local)
+				fields[tk] = &lv
 			}
 		}
 	}
-	if err := s.st.Job.Update(id, fields); err != nil {
+	// 合并待更新字段到副本做全量校验,并把 validateJob 的规范化值写回 fields
+	applyJobFields(cur, fields)
+	// 兼容存量/直接落库的 schedule_kind="" 旧记录:本次未修改调度字段时,校验副本视同 api(不回写 fields)。
+	if !hasScheduleChange(fields) && cur.ScheduleKind == "" {
+		cur.ScheduleKind = "api"
+	}
+	if err := validateJob(cur); err != nil {
+		return fmt.Errorf("%w: %v", ErrJobValidate, err)
+	}
+	if _, ok := fields["execute_type"]; ok {
+		fields["execute_type"] = cur.ExecuteType
+	}
+	if _, ok := fields["max_concurrency"]; ok {
+		fields["max_concurrency"] = cur.MaxConcurrency
+	}
+	if _, ok := fields["max_wait_seconds"]; ok {
+		fields["max_wait_seconds"] = cur.MaxWaitSeconds
+	}
+	if hasScheduleChange(fields) {
+		next, err := computeNextRun(cur)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrJobValidate, err)
+		}
+		if next != nil {
+			lv := next.In(time.Local)
+			fields["next_run_time"] = lv
+		} else {
+			fields["next_run_time"] = nil
+		}
+	}
+	if hasOptionsChange(fields) {
+		if err := mergeJobOpts(cur, fields); err != nil {
+			return fmt.Errorf("%w: %v", ErrJobValidate, err)
+		}
+	}
+	rows, err := s.st.Job.UpdateInApp(appID, id, fields)
+	if err != nil {
 		return err
+	}
+	if rows == 0 {
+		// 并发删除兜底:s.Get 之后被删则返 ErrJobNotFound(SQLite 同值更新仍返回 1,MySQL 可能返回 0;再确认存在性)
+		if _, gerr := s.Get(appID, id); gerr != nil {
+			return gerr
+		}
 	}
 	// 无条件唤醒:enabled/调度字段变化会重算 next_run(可能提前最近到期);
 	// 非调度字段更新也唤醒仅多一次空扫,省去按字段特判的维护成本。
@@ -259,13 +326,29 @@ func applyJobFields(j *domain.Job, fields map[string]any) {
 			if s, ok := v.(string); ok {
 				j.ScheduleExpr = s
 			}
+		case "callback_url":
+			if s, ok := v.(string); ok {
+				j.CallbackURL = s
+			}
 		case "start_time":
-			if t, ok := v.(*time.Time); ok {
+			switch t := v.(type) {
+			case nil:
+				j.StartTime = nil
+			case *time.Time:
 				j.StartTime = t
+			case time.Time:
+				lv := t
+				j.StartTime = &lv
 			}
 		case "end_time":
-			if t, ok := v.(*time.Time); ok {
+			switch t := v.(type) {
+			case nil:
+				j.EndTime = nil
+			case *time.Time:
 				j.EndTime = t
+			case time.Time:
+				lv := t
+				j.EndTime = &lv
 			}
 		case "max_concurrency":
 			j.MaxConcurrency = toInt(v)
@@ -299,8 +382,9 @@ func toInt(v any) int {
 
 // Delete 删除 job 并级联清理其实例与回调记录(避免孤儿数据;实例日志文件靠 instance_retention_days 清理)。
 // 同事务:job / instance / callback 三表删除原子,失败整体回滚;job 不存在返回 ErrJobNotFound。
+// 删除成功后释放调度器内该 job 的在飞槽、排队项与延迟 timer,防 worker 负载计数永久泄漏。
 func (s *JobService) Delete(appID, id int64) error {
-	return s.st.DB.Transaction(func(tx *gorm.DB) error {
+	if err := s.st.DB.Transaction(func(tx *gorm.DB) error {
 		res := tx.Where("app_id = ? AND id = ?", appID, id).Delete(&domain.Job{})
 		if res.Error != nil {
 			return res.Error
@@ -312,7 +396,13 @@ func (s *JobService) Delete(appID, id int64) error {
 			return err
 		}
 		return tx.Where("job_id = ?", id).Delete(&domain.Callback{}).Error
-	})
+	}); err != nil {
+		return err
+	}
+	if s.sch != nil {
+		s.sch.ReleaseJobInFlight(id)
+	}
+	return nil
 }
 
 func (s *JobService) Get(appID, id int64) (*domain.Job, error) {
@@ -346,9 +436,14 @@ func (s *JobService) TriggerReturnInstance(appID, id int64, priority int, instan
 	return s.TriggerReturnInstanceWithHeaders(appID, id, priority, instanceParams, delayMS, nil, source)
 }
 
+const maxTriggerDelayMS = int64(365 * 24 * time.Hour / time.Millisecond)
+
 // TriggerReturnInstanceWithHeaders 同 TriggerReturnInstance,额外支持实例级 callbackHeaders 覆盖
 // (允许 value="" 删除任务级同名默认头);校验并编码后独立存入实例表,不泄露给 worker。
 func (s *JobService) TriggerReturnInstanceWithHeaders(appID, id int64, priority int, instanceParams string, delayMS int64, callbackHeaders map[string]string, source string) (int64, error) {
+	if delayMS < 0 || delayMS > maxTriggerDelayMS {
+		return 0, fmt.Errorf("%w: delay 超出合法范围(0 ~ 365 天)", ErrJobValidate)
+	}
 	job, err := s.Get(appID, id)
 	if err != nil {
 		return 0, err

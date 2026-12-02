@@ -42,8 +42,8 @@ type pjResult struct {
 }
 
 func (r pjResult) ok() bool {
-	if r.Success != nil && *r.Success {
-		return true
+	if r.Success != nil {
+		return *r.Success
 	}
 	if len(r.Code) > 0 {
 		s := strings.TrimSpace(strings.Trim(string(r.Code), `"`))

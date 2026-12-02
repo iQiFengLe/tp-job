@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,11 +57,21 @@ func New(timeout time.Duration, log *slog.Logger) *Registry {
 	}
 }
 
+func cloneTags(src []string) []string {
+	if src == nil {
+		return nil
+	}
+	dst := make([]string, len(src))
+	copy(dst, src)
+	return dst
+}
+
 // Heartbeat 注册或刷新一个 worker。
 func (r *Registry) Heartbeat(w WorkerInfo) {
 	if w.AppID == 0 || w.WorkerAddress == "" {
 		return
 	}
+	tags := cloneTags(w.Tags)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	m, ok := r.workers[w.AppID]
@@ -69,12 +81,13 @@ func (r *Registry) Heartbeat(w WorkerInfo) {
 	}
 	if existing, ok := m[w.WorkerAddress]; ok {
 		existing.Metrics = w.Metrics
-		existing.Tags = w.Tags
+		existing.Tags = tags
 		existing.AcceptNotTagJob = w.AcceptNotTagJob
 		existing.Protocol = w.Protocol
 		existing.LastHeartbeat = time.Now()
 		return
 	}
+	w.Tags = tags
 	w.LastHeartbeat = time.Now()
 	cp := w
 	m[w.WorkerAddress] = &cp
@@ -164,7 +177,9 @@ func (r *Registry) PickFull(appID int64, jobTag string) (WorkerInfo, bool) {
 		}
 		return WorkerInfo{}, false
 	}
-	return *best, true
+	cp := *best
+	cp.Tags = cloneTags(best.Tags)
+	return cp, true
 }
 
 // IsOnline worker 是否在线。
@@ -255,7 +270,9 @@ func (r *Registry) Online(appID int64) []WorkerInfo {
 	src := r.onlineLocked(appID)
 	out := make([]WorkerInfo, 0, len(src))
 	for _, w := range src {
-		out = append(out, *w)
+		cp := *w
+		cp.Tags = cloneTags(w.Tags)
+		out = append(out, cp)
 	}
 	return out
 }
@@ -299,11 +316,31 @@ func (r *Registry) Run(ctx context.Context) {
 	}
 }
 
-// NormalizeAddress 保证地址为 host:port(去 scheme / 路径)。worker 上报的通常已是 "ip:port"。
+// ValidateAddress 校验 worker 上报的地址为合法 host:port(允许带 http(s):// 前缀,但禁止含 ?/#/空白/@ 等 URL 注入字符)。
+func ValidateAddress(addr string) bool {
+	if addr == "" || strings.ContainsAny(addr, " \t\r\n?#@") {
+		return false
+	}
+	norm := NormalizeAddress(addr)
+	host, portStr, err := net.SplitHostPort(norm)
+	if err != nil || host == "" {
+		return false
+	}
+	p, err := strconv.Atoi(portStr)
+	return err == nil && p >= 1 && p <= 65535
+}
+
+// NormalizeAddress 保证地址为 host:port(去空白、大小写无关去 scheme、截断路径/query/fragment)。
 func NormalizeAddress(addr string) string {
-	addr = strings.TrimPrefix(addr, "http://")
-	addr = strings.TrimPrefix(addr, "https://")
-	if i := strings.Index(addr, "/"); i >= 0 {
+	addr = strings.TrimSpace(addr)
+	lower := strings.ToLower(addr)
+	switch {
+	case strings.HasPrefix(lower, "http://"):
+		addr = addr[len("http://"):]
+	case strings.HasPrefix(lower, "https://"):
+		addr = addr[len("https://"):]
+	}
+	if i := strings.IndexAny(addr, "/?#"); i >= 0 {
 		addr = addr[:i]
 	}
 	return addr

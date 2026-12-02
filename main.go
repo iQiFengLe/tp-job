@@ -94,8 +94,8 @@ func main() {
 		fail(err)
 	}
 
-	// 鉴权安全校验:release 模式拒绝默认/空管理员密码启动(防管理接口裸奔上线)。
-	if err := cfg.Auth.Validate(cfg.Server.Mode == "release"); err != nil {
+	// 配置合法性与鉴权安全校验:校验 server.mode / port、release 模式拒绝无限流或开启 auto_login。
+	if err := cfg.Validate(); err != nil {
 		fail(err)
 	}
 	// /server/*、/worker/* 协议端点无鉴权(对齐 PowerJob Server 设计):可被任意调用——
@@ -174,13 +174,14 @@ func main() {
 		cbPump.Start(ctx)
 	}
 	// PowerJob 同步客户端:作为 OpenAPI 客户端拉取外部 PowerJob server 的任务定义。
-	// ServerAddress 由 admin 显式填写(import-powerjob 仅 admin 可调 + validateAddr 限 scheme)。
+	// ServerAddress 由 admin 显式填写(import-powerjob 仅 admin 可调 + validateAddr 限 scheme);禁重定向防 302 诱导。
 	pjClient := powerjob.NewClient(&http.Client{
-		Timeout:   30 * time.Second,
-		Transport: dispatch.NewDialTransport(15 * time.Second),
+		Timeout:       30 * time.Second,
+		Transport:     dispatch.NewDialTransport(15 * time.Second),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	})
 	var bg sync.WaitGroup
-	// runBG 启动带 panic 自愈的后台循环:fn panic 时 recover+log+1s 退避后重启(fn 正常返回则退出)。
+	// runBG 启动带 panic 自愈的后台循环:fn panic 时 recover+log+1s 退避后重启(fn 正常返回或 ctx 取消则退出)。
 	// 防止 workerreg/auth/instancelog 任一循环因单点 panic 静默停止。
 	runBG := func(name string, fn func()) {
 		bg.Add(1)
@@ -190,8 +191,17 @@ func main() {
 				ok := func() (ok bool) {
 					defer func() {
 						if r := recover(); r != nil {
+							if ctx.Err() != nil {
+								log.Error("后台循环关闭期 panic,停止重启", "name", name, "panic", r)
+								ok = true
+								return
+							}
 							log.Error("后台循环 panic,1s 后重启", "name", name, "panic", r)
-							time.Sleep(time.Second)
+							select {
+							case <-ctx.Done():
+								ok = true
+							case <-time.After(time.Second):
+							}
 						} else {
 							ok = true
 						}
@@ -212,7 +222,7 @@ func main() {
 	// HTTP 服务
 	webFS := resolveWebFS()
 	handler := buildRouter(routerDeps{
-		cfg: cfg, st: st,
+		ctx: ctx, cfg: cfg, st: st,
 		appSvc: appSvc, adminUserSvc: adminUserSvc, jobSvc: jobSvc, insSvc: insSvc,
 		reg: reg, il: il, authStore: authStore, loginSvc: loginSvc,
 		pjClient: pjClient,
@@ -227,10 +237,12 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	httpErrCh := make(chan error, 1)
 	go func() {
 		log.Info("HTTP 服务启动", "addr", httpSrv.Addr)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("HTTP 服务异常退出", "err", err)
+			httpErrCh <- err
 			cancel()
 		}
 	}()
@@ -248,25 +260,29 @@ func main() {
 		}()
 	}
 
-	// 优雅关闭
+	// 优雅关闭:同时监听退出信号与 HTTP 监听失败,防止端口占用时进程挂死为僵尸进程。
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-quit
-	log.Info("收到退出信号", "sig", sig.String())
+	var httpExitErr error
+	select {
+	case sig := <-quit:
+		log.Info("收到退出信号", "sig", sig.String())
+	case httpExitErr = <-httpErrCh:
+		log.Error("因 HTTP 服务异常退出触发关闭", "err", httpExitErr)
+	}
 
 	cancel() // 停止调度器 / reaper / 清理循环
 
 	// 先停 HTTP(拒新请求、处理完在飞 handler),再等后台 goroutine 退出,最后关 DB——避免后台/reaper
-	// 仍在写库时 Close DB 造成竞态。sch.Wait 等调度循环 + 派发子协程;bg 等注册表/会话/日志清理循环。
-	// 关闭总预算 30s:须 > 派发 POST 超时(10s)+ callback POST 超时(默认 10s)+ DB 提交余量,
-	// 确保 in-flight 派发/回调能在关闭前完成或超时回收,避免强杀在飞写库(原 10s 与 POST 超时同值,
-	// 慢 DB/网络下卡边界)。httpSrv.Shutdown 与三类协程等待共用此预算——单一 deadline 而非各自独立
-	// 超时串行累加(快的先过,慢的吃剩余,总时长封顶 30s)。
+	// 仍在写库时 Close DB 造成竞态。单一 deadline(总预算 30s)由 httpSrv.Shutdown 与后台等待共享。
 	const shutdownTimeout = 30 * time.Second
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	deadline := time.Now().Add(shutdownTimeout)
+	shutCtx, shutCancel := context.WithDeadline(context.Background(), deadline)
 	defer shutCancel()
-	if err := httpSrv.Shutdown(shutCtx); err != nil {
-		log.Error("HTTP 关闭失败", "err", err)
+	if httpExitErr == nil {
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			log.Error("HTTP 关闭失败", "err", err)
+		}
 	}
 	schDone, bgDone, cbDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() { sch.Wait(); close(schDone) }()
@@ -277,7 +293,6 @@ func main() {
 		}
 		close(cbDone)
 	}()
-	deadline := time.Now().Add(shutdownTimeout)
 	for _, w := range []struct {
 		name string
 		done <-chan struct{}
@@ -301,11 +316,15 @@ func main() {
 	if sqlDB, err := st.DB.DB(); err == nil {
 		_ = sqlDB.Close()
 	}
+	if httpExitErr != nil {
+		os.Exit(1)
+	}
 	log.Info("已安全退出")
 }
 
 // routerDeps buildRouter 的装配依赖。
 type routerDeps struct {
+	ctx          context.Context
 	cfg          *config.Config
 	st           *repository.Store
 	appSvc       *dservice.AppService
@@ -339,9 +358,15 @@ func buildRouter(d routerDeps) *gin.Engine {
 	r.GET("/health", func(c *gin.Context) { health(c, d.st) })
 
 	// /api:登录公开;me/logout 与资源路由各自前置 SessionAuth(在 own 内部按矩阵挂)。
+	// /login 与 /auto-login 共享同一个限流器实例(避免重复配额与多余清理协程),且 release 强制关闭 auto-login。
 	api := r.Group("/api")
-	api.POST("/auth/login", own.LoginRateLimit(d.cfg.Auth.Login.MaxAttemptsPerMin), own.LoginHandler(d.loginSvc))
-	api.POST("/auth/auto-login", own.LoginRateLimit(d.cfg.Auth.Login.MaxAttemptsPerMin), own.AutoLoginHandler(d.loginSvc, d.cfg.Debug.AutoLogin))
+	rlCtx := d.ctx
+	if rlCtx == nil {
+		rlCtx = context.Background()
+	}
+	loginRL := own.LoginRateLimitWithCtx(rlCtx, d.cfg.Auth.Login.MaxAttemptsPerMin)
+	api.POST("/auth/login", loginRL, own.LoginHandler(d.loginSvc))
+	api.POST("/auth/auto-login", loginRL, own.AutoLoginHandler(d.loginSvc, d.cfg.Debug.AutoLogin && d.cfg.Server.Mode != "release"))
 	own.RegisterAuth(api, own.Deps{Auth: d.authStore, AdminUsers: d.adminUserSvc})
 	own.Register(api, own.Deps{
 		Apps: d.appSvc, Jobs: d.jobSvc, Instances: d.insSvc,

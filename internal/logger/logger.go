@@ -6,13 +6,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/natefinch/lumberjack.v2"
 
 	"tp-job/internal/config"
 )
-
-var defaultLogger *slog.Logger
 
 // Init 初始化全局日志：同时输出到控制台和滚动文件。
 func Init(cfg config.Log) (*slog.Logger, error) {
@@ -36,25 +35,21 @@ func Init(cfg config.Log) (*slog.Logger, error) {
 		Level:     level,
 		AddSource: false,
 	})
-	defaultLogger = slog.New(handler).With("service", "tp-job")
-	slog.SetDefault(defaultLogger)
-	return defaultLogger, nil
+	l := slog.New(handler).With("service", "tp-job")
+	slog.SetDefault(l)
+	return l, nil
 }
 
-// L 返回全局 logger
+// L 返回全局 logger(经 slog.Default 并发安全读取)
 func L() *slog.Logger {
-	if defaultLogger == nil {
-		// 兜底，未初始化时使用默认 logger
-		return slog.Default()
-	}
-	return defaultLogger
+	return slog.Default()
 }
 
 func parseLevel(s string) slog.Level {
-	switch s {
+	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "debug":
 		return slog.LevelDebug
-	case "warn":
+	case "warn", "warning":
 		return slog.LevelWarn
 	case "error":
 		return slog.LevelError

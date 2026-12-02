@@ -46,6 +46,10 @@ func (d Deps) assertApp(c *gin.Context) {
 		c.JSON(http.StatusOK, ResultFail("app("+appName+") is not registered"))
 		return
 	}
+	if app.Status != 1 {
+		c.JSON(http.StatusOK, ResultFail("app("+appName+") is disabled"))
+		return
+	}
 	c.JSON(http.StatusOK, ResultOK(app.ID))
 }
 
@@ -59,13 +63,13 @@ func (d Deps) acquire(c *gin.Context) {
 func (d Deps) workerHeartbeat(c *gin.Context) {
 	var req HeartbeatReq
 	_ = c.ShouldBindJSON(&req)
-	if req.AppName == "" || req.WorkerAddress == "" {
+	if req.AppName == "" || !workerreg.ValidateAddress(req.WorkerAddress) {
 		c.Status(http.StatusOK)
 		return
 	}
 	app, err := d.Apps.GetByName(req.AppName)
-	if err != nil {
-		c.Status(http.StatusOK) // 容错:未知 app 静默,避免 worker 反压
+	if err != nil || app.Status != 1 {
+		c.Status(http.StatusOK) // 容错:未知或已禁用 app 静默,避免 worker 反压
 		return
 	}
 	tags := req.Tags
@@ -99,6 +103,16 @@ func (d Deps) reportInstanceStatus(c *gin.Context) {
 		c.JSON(http.StatusOK, AskSucceedNil()) // 脏 id(FlexInt64 解析失败),对齐 reportLog 跳过
 		return
 	}
+	if ins, gerr := d.Instances.Get(int64(req.InstanceID)); gerr == nil {
+		if int64(req.JobID) > 0 && ins.JobID != int64(req.JobID) {
+			c.JSON(http.StatusOK, AskFailed("jobId 与实例不匹配"))
+			return
+		}
+		if ins.Status == domain.StatusQueued {
+			c.JSON(http.StatusOK, AskSucceedNil()) // 未派发实例不接受 worker 状态回报
+			return
+		}
+	}
 	status, _ := WireToDomain(req.InstanceStatus)
 	if err := d.Instances.ReportStatusWithProgress(int64(req.InstanceID), status, req.Result, req.Progress, req.ProgressMessage); err != nil {
 		c.JSON(http.StatusOK, AskFailed(err.Error()))
@@ -124,6 +138,10 @@ func (d Deps) reportInstanceProgress(c *gin.Context) {
 		c.JSON(http.StatusOK, AskSucceedNil())
 		return
 	}
+	if ins, gerr := d.Instances.Get(int64(req.InstanceID)); gerr == nil && ins.Status == domain.StatusQueued {
+		c.JSON(http.StatusOK, AskSucceedNil()) // 未派发实例不接受 worker 进度回报
+		return
+	}
 	err := d.Instances.ReportProgress(int64(req.InstanceID), dservice.ProgressUpdate{
 		Progress:        *req.Progress,
 		ProgressMessage: req.ProgressMessage,
@@ -137,12 +155,18 @@ func (d Deps) reportInstanceProgress(c *gin.Context) {
 	c.JSON(http.StatusOK, AskSucceedNil())
 }
 
+const maxReportLogBatch = 1000
+
 // reportLog POST /server/reportLog:批量落库到实例日志文件。始终 200,避免 worker 反压。
 func (d Deps) reportLog(c *gin.Context) {
 	var req LogReportReq
 	_ = c.ShouldBindJSON(&req)
+	items := req.InstanceLogContents
+	if len(items) > maxReportLogBatch {
+		items = items[:maxReportLogBatch] // 限单批条数,防单次大包触发海量 DB/磁盘 IO 放大
+	}
 	cache := make(map[int64]*domain.Instance)
-	for _, lc := range req.InstanceLogContents {
+	for _, lc := range items {
 		iid := int64(lc.InstanceID)
 		if iid <= 0 {
 			// 主键自增从 1 起,id<=0 必为 FlexInt64 解析失败的脏数据(空/null/缺字段)。
