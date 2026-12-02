@@ -231,6 +231,7 @@ SessionAuth,幂等。响应 data:`{logged_out: true}`。
 | `retry_max_backoff_sec` | int | 1800 | 退避上限 |
 | `default_priority` | int | 0 | 实例优先级 |
 | `callback_url` | string | — | 实例状态变更回调 URL |
+| `callback_headers` | map[string]string | — | 任务级默认回调 HTTP Headers(最多 32 项 / ≤16KB,禁 CRLF/保留头/空值) |
 | `enabled` | bool? | true | 是否启用 |
 
 响应 data `JobView`(字段见下方 GET)。
@@ -254,6 +255,7 @@ SessionAuth,幂等。响应 data:`{logged_out: true}`。
 | `next_run_time` | string?(RFC3339) | 下次触发 |
 | `start_time`, `end_time` | int64 | 毫秒戳,0=无界 |
 | `callback_url` | string | |
+| `callback_headers` | map[string]string | 任务级默认回调 HTTP Headers(可选) |
 | `enabled` | bool | |
 | `from_id` | string | 来源 ID(自建=uuid;PowerJob=`pj:<serverKey>:<原jobID>`) |
 | `from_type` | string | `SELF` / `powerjob` |
@@ -271,7 +273,7 @@ SessionAuth,幂等。响应 data:`{logged_out: true}`。
 
 #### `POST /api/apps/:appId/jobs/:id/trigger`
 
-查询参数:`priority`(默认 0)、`instance_params`(可选,透传给实例)。响应 data:`{id, triggered: true, priority}`。实例 `trigger_type=manual`,source `api`。
+查询参数:`priority`(默认 0)、`instance_params`(可选,透传给实例);也支持可选 JSON body `{priority?, instance_params?, callback_headers?}`(body 优先级高于 query;`callback_headers` 为实例级回调头覆盖,允许空串 `""` 抑制任务级同名默认头,且不透传给 worker)。响应 data:`{id, instance_id, triggered: true, priority}`。实例 `trigger_type=manual`,source `api`。
 
 ```bash
 curl -XPOST 'http://127.0.0.1:8080/api/apps/1/jobs/1/trigger?priority=5&instance_params=hello' \
@@ -298,7 +300,7 @@ curl -XPOST 'http://127.0.0.1:8080/api/apps/1/jobs/1/trigger?priority=5&instance
 
 #### `GET /api/apps/:appId/instances`
 
-查询:`job_id?`、`status?`(领域值,如 `running`/`failed`)、`page`、`size`。响应 data:`{list: [InstanceView], total}`。
+查询:`job_id?`、`status?`(领域值,如 `running`/`failed`)、`root_instance_id?`(按归属链过滤,包含链首与全部重试子实例)、`page`、`size`。响应 data:`{list: [InstanceView], total}`。
 
 `InstanceView` 字段:
 
@@ -306,6 +308,8 @@ curl -XPOST 'http://127.0.0.1:8080/api/apps/1/jobs/1/trigger?priority=5&instance
 |---|---|---|
 | `id`, `job_id`, `app_id` | int64 | |
 | `status` | string | 领域状态码 |
+| `progress` | float64 | 执行进度 `0~100`(最多 3 位小数,始终输出) |
+| `progress_message` | string | 可选进度说明/中间数据 |
 | `trigger_type` | string | auto/manual/retry |
 | `schedule_kind` | string | 列表批量从关联 job 填(单查不填) |
 | `priority`, `retry_index` | int | |
@@ -329,7 +333,7 @@ curl -XPOST 'http://127.0.0.1:8080/api/apps/1/jobs/1/trigger?priority=5&instance
 
 #### `GET /api/apps/:appId/instances/:iid`
 
-响应 data `InstanceView`(无 schedule_kind)。`:iid` 经 `GetInApp` 校验归属。不存在 404。
+查询:`by?`(`by=root` 时把 `:iid` 视为 `root_instance_id`,返回该重试链中最新的实例)。响应 data `InstanceView`(无 schedule_kind)。`:iid` 经 `GetInApp` / `GetLatestByRootInApp` 校验归属。不存在 404。
 
 #### `POST /api/apps/:appId/instances/:iid/stop`
 
@@ -388,11 +392,22 @@ curl -XPOST http://127.0.0.1:8080/api/apps/1/instances/5/priority \
 
 ### `POST /worker/instances/:iid/status`
 
-请求体 `ReportStatusReq`:`{workerAddress, status, result}`。
+请求体 `ReportStatusReq`:`{workerAddress, status, result, progress?, progressMessage?}`。
 
 - `workerAddress` 须与实例绑定的 worker_address 一致,否则 403 `worker 与实例绑定不一致,拒绝状态上报`(防伪造 id 篡改)
 - `status` 用领域字符串(`success`/`failed`/`running`/...)
+- `progress`(可选,float64 `0~100`,最多 3 位小数);进入 `success` 终态且未传 `progress` 时服务端自动补 `100`
 - 实例不存在 404
+
+响应 data:`{ok: true}`。
+
+### `POST /worker/instances/:iid/progress`
+
+请求体 `ReportProgressReq`:`{workerAddress, progress, progressMessage?, result?, notifyCallback?}`。
+
+- `workerAddress` 须与实例绑定的 worker_address 一致(403),实例不存在 404
+- `progress` 必填(`0~100`,最多 3 位小数,非法 400);不改变实例状态,受终态守护保护
+- `notifyCallback`(bool,默认 `false`):为 `true` 时同事务写入一条 `event_status="progress"` 的回调(payload 内 `instance.status` 仍保持真实状态)
 
 响应 data:`{ok: true}`。
 
@@ -419,6 +434,7 @@ curl -XPOST http://127.0.0.1:8080/worker/instances/1/status \
 | `/server/acquire` | GET | 无 | ResultDTO | server_address(string) |
 | `/server/workerHeartbeat` | POST | HeartbeatReq | **200 空体** | — |
 | `/server/reportInstanceStatus` | POST | ReportInstanceStatusReq | AskResponse(base64) | base64("null") |
+| `/server/reportInstanceProgress` | POST | ReportInstanceProgressReq | AskResponse(base64) | base64("null") |
 | `/server/reportLog` | POST | LogReportReq | **200 空体** | — |
 | `/server/queryJobCluster` | POST | QueryClusterReq | AskResponse(base64) | base64([]workerAddress) |
 
@@ -428,7 +444,15 @@ curl -XPOST http://127.0.0.1:8080/worker/instances/1/status \
 
 ### `POST /server/reportInstanceStatus`
 
-请求体:`{instanceId: FlexInt64, jobId: FlexInt64, instanceStatus: int, result: string}`。`instanceStatus` 须在 `{1,2,3,4,5,9,10}`(见状态码对照),非法码或 `instanceId<=0` 静默忽略。
+请求体:`{instanceId: FlexInt64, jobId: FlexInt64, instanceStatus: int, result: string, progress?: float64, progressMessage?: string}`。`instanceStatus` 须在 `{1,2,3,4,5,9,10}`(见状态码对照),非法码或 `instanceId<=0` 静默忽略。`progress`(可选,`0~100` 最多 3 位小数)非法返 `AskFailed`;上报 `5(success)` 且未传 `progress` 时服务端自动置 `100`。
+
+### `POST /server/reportInstanceProgress`
+
+请求体:`{instanceId: FlexInt64, jobId?: FlexInt64, progress: float64, progressMessage?: string, result?: string, notifyCallback?: bool}`。
+
+- `progress` 必填(`0~100`,最多 3 位小数),缺失或越界返 `AskFailed`;`instanceId<=0` 静默忽略
+- 仅更新非终态实例进度(受终态守护保护),不修改状态机
+- `notifyCallback=true` 时同事务产生一条 `event_status="progress"` 回调,把最新 `progress`/`progress_message`/`result` 推给业务系统(默认 `false`)
 
 ### `POST /server/reportLog`
 
@@ -465,14 +489,16 @@ curl -XPOST http://127.0.0.1:8080/worker/instances/1/status \
 | `POST /openApi/deleteJob` | — | form `appId`,`jobId` | null |
 | `POST /openApi/disableJob` | — | form `appId`,`jobId` | null |
 | `POST /openApi/enableJob` | — | form `appId`,`jobId` | null |
-| `POST /openApi/runJob` | RunJobRequest | form `appId`,`jobId`,`instanceParams`?,`delay`? | instanceID(int64) |
-| `POST /openApi/runJob2` | RunJobRequest | JSON `RunJobReq` | instanceID(PowerResultDTO) |
+| `POST /openApi/runJob` | RunJobRequest | form `appId`,`jobId`,`instanceParams`?,`delay`?,`callbackHeaders`? | instanceID(int64) |
+| `POST /openApi/runJob2` | RunJobRequest | JSON `RunJobReq`(含可选 `callbackHeaders`) | instanceID(PowerResultDTO) |
 
-**`SaveJobReq` 字段**(对齐 powerjob-common,全指针):`id`、`jobName`、`jobDescription`、`appId`、`jobParams`、`timeExpressionType`(数字码 1/2/3/4/5 或枚举名 `API`/`CRON`/`FIXED_RATE`/`FIXED_DELAY`/`WORKFLOW`)、`timeExpression`、`startTime`/`endTime`(ms)、`concurrency`、`instanceTimeLimit`(ms→秒存 timeout_sec)、`instanceRetryNum`、`enable`、`tag`。创建时给 `timeExpression` 必须同时给 `timeExpressionType`,否则 fail(防 cron 被静默忽略)。
+**`SaveJobReq` 字段**(对齐 powerjob-common,全指针):`id`、`jobName`、`jobDescription`、`appId`、`jobParams`、`timeExpressionType`(数字码 1/2/3/4/5 或枚举名 `API`/`CRON`/`FIXED_RATE`/`FIXED_DELAY`/`WORKFLOW`)、`timeExpression`、`startTime`/`endTime`(ms)、`concurrency`、`instanceTimeLimit`(ms→秒存 timeout_sec)、`instanceRetryNum`、`enable`、`tag`、`callbackUrl`、`callbackHeaders`(`*map[string]string`,`{}` 清空)。创建时给 `timeExpression` 必须同时给 `timeExpressionType`,否则 fail(防 cron 被静默忽略)。
 
 **`JobInfoQuery` 字段**(JSON,全指针):`idEq`、`jobNameEq`、`jobNameLike`(LIKE %x%)、`tagEq`。
 
-**`runJob`/`runJob2` 的优先级约定**:`instanceParams` 若为 JSON 且含 `priority` 字段(数字或字符串),解出注入实例;否则 0(兼容原协议)。source 分别为 `openapi-runJob` / `openapi-runJob2`,trigger_type=manual。
+**`runJob`/`runJob2` 的优先级与回调头约定**:
+- `instanceParams` 若为 JSON 且含 `priority` 字段(数字或字符串),解出注入实例;否则 0(兼容原协议)。
+- `callbackHeaders` 支持通过独立参数(`runJob` form JSON 字符串 / `runJob2` 顶层 `callbackHeaders` map)传入,也兼容在 `instanceParams` JSON 中附带 `"callbackHeaders"` 对象(服务端会自动提取并从 `instanceParams` 中剥离,确保业务回调令牌**永不泄露给 worker**;两者同传时顶层覆盖 `instanceParams`)。实例级 `callbackHeaders` 随重试链自动继承,允许空串 `""` 抑制任务级同名默认头。source 分别为 `openapi-runJob` / `openapi-runJob2`,trigger_type=manual。
 
 **与 PowerJob 原版(`powerjob-common`)的字段差异**(对照 `E:\projects\powerjob-ref`):
 
@@ -490,11 +516,11 @@ curl -XPOST http://127.0.0.1:8080/worker/instances/1/status \
 | `POST /openApi/cancelInstance` | — | form `instanceId` | null |
 | `POST /openApi/retryInstance` | — | form `instanceId` | null(非 failed/timeout fail) |
 | `POST /openApi/setInstancePriority` | —(tp-job 扩展) | form `instanceId`,`priority`(int) | null(非 queued fail) |
-| `POST /openApi/fetchInstanceStatus` | — | form `instanceId` | PowerJob 数字状态码(int) |
-| `POST /openApi/fetchInstanceInfo` | — | form `instanceId` | InstanceInfoDTO |
+| `POST /openApi/fetchInstanceStatus` | — | form `instanceId` 或 `rootInstanceId`(二选一) | PowerJob 数字状态码(int) |
+| `POST /openApi/fetchInstanceInfo` | — | form `instanceId` 或 `rootInstanceId`(二选一) | InstanceInfoDTO |
 | `POST /openApi/queryInstance` | InstancePageQuery | JSON `InstancePageQuery` | PageResult |
 
-`stop` 与 `cancel` 区别:分别落 `stopped` / `canceled` 两态。
+`stop` 与 `cancel` 区别:分别落 `stopped` / `canceled` 两态。`fetchInstanceStatus`/`fetchInstanceInfo` 传 `rootInstanceId` 时返回该重试链中最新的实例(含尚未重试的链首自身);`instanceId` 与 `rootInstanceId` 同时传入或均未传返回 fail。
 
 **`setInstancePriority`**(tp-job 扩展,原版 PowerJob OpenAPI 无):调整 **queued** 实例优先级。form `instanceId` + `priority`(int,必填,允许负值与 0;数值越大越优先)。仅 queued 实例可调——push 架构下实例一旦派发(`waiting_receive`/`running`)优先级已无作用域,故拒绝 → 非 queued fail `ErrInstanceNotQueued`。可选 `appId` 校验归属(对齐 stop/cancel/retry)。即时生效于内存派发队列(`heap.Fix`)并落 DB(真相源,重启恢复据此重排)。
 
@@ -503,11 +529,36 @@ curl -XPOST http://127.0.0.1:8080/openApi/setInstancePriority \
   -d 'instanceId=5&priority=10'
 ```
 
-**`InstancePageQuery`** 字段(JSON):`index`(0-based 页码)、`pageSize`(<=0 默认 10)、`instanceIdEq`(精确查,绕过分页)、`jobIdEq`、`appId`(经优先级规则)、`statusIn`(PowerJob 数字码列表,多状态 OR)。
+**`InstancePageQuery`** 字段(JSON):`index`(0-based 页码)、`pageSize`(<=0 默认 10)、`instanceIdEq`(精确查,绕过分页)、`rootInstanceIdEq`(按归属链查,包含链首与重试子实例)、`latestOnly`(bool,与 `rootInstanceIdEq` 配合时仅返回最新一条)、`jobIdEq`、`appId`(经优先级规则)、`statusIn`(PowerJob 数字码列表,多状态 OR)。
 
 **`PageResult`**:`{index, pageSize, totalPages, totalItems, data: [InstanceInfoDTO]}`。
 
-**`InstanceInfoDTO`**(对齐 `tech.powerjob.common.response.InstanceInfoDTO`):`jobId`、`appId`、`instanceId`、`jobParams`、`instanceParams`、`status`(数字码)、`result`、`expectedTriggerTime`/`actualTriggerTime`/`finishedTime`(ms)、`taskTrackerAddress`、`runningTimes`(=retryIndex+1)、`gmtCreate`/`gmtModified`。
+**`InstanceInfoDTO`**(对齐 `tech.powerjob.common.response.InstanceInfoDTO`,扩展进度与链首):`jobId`、`appId`、`instanceId`、`rootInstanceId`(链首 ID)、`jobParams`、`instanceParams`、`status`(数字码)、`progress`(`0~100` 最多 3 位小数,始终输出)、`progressMessage`、`result`、`expectedTriggerTime`/`actualTriggerTime`/`finishedTime`(ms)、`taskTrackerAddress`、`runningTimes`(=retryIndex+1)、`gmtCreate`/`gmtModified`。
+
+---
+
+## Callback 回调推送规范
+
+任务配置 `callback_url` 且服务端开启 `scheduler.callback.enabled=true` 时,实例状态变更以及 worker 显式带 `notifyCallback=true` 上报进度时,会在写库同一事务内快照生成回调记录并异步 POST 推送(at-least-once):
+
+- **Payload**:
+  ```json
+  {
+    "event_status": "progress",
+    "occurred_at": "2026-12-02T14:30:00+08:00",
+    "instance": {
+      "id": 102, "job_id": 10, "app_id": 1, "root_instance_id": 100,
+      "status": "running", "progress": 45.125, "progress_message": "chunk 9/20",
+      "result": "{\"uploaded\":9}", "worker_address": "10.0.0.1:9001", "trigger_time": "..."
+    },
+    "job": { "id": 10, "name": "file-job", "tag": "file" }
+  }
+  ```
+  - `event_status` 为 `"progress"` 时,`instance.status` 仍保持实例真实状态(如 `"running"`),不覆盖为 `"progress"`。
+- **自定义 HTTP Headers**:
+  - 任务级 `callback_headers` 作为默认头,单次触发传入的实例级 `callbackHeaders` 按大小写不敏感(`CanonicalHeaderKey`)覆盖合并(空串 `""` 删除任务级同名默认头),并在事件瞬间快照入库。
+  - 上限 32 项 / JSON 序列化 ≤ 16KB,禁 CRLF 与保留头(`Host`/`Content-Length`/`Transfer-Encoding`/`Connection`/`Content-Type`/`X-TaskSchedule-Event-ID`)。
+  - 推送时服务端始终强制设置 `Content-Type: application/json` 与 `X-TaskSchedule-Event-ID: cb-<id>`。
 
 ---
 

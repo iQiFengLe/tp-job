@@ -95,7 +95,16 @@ func runHandler(server, workerAddr string, w http.ResponseWriter, r *http.Reques
 			"result":        "started",
 		})
 
-		time.Sleep(time.Second) // 模拟执行
+		time.Sleep(500 * time.Millisecond) // 模拟前段执行
+		// 进度上报示例:汇报 50% 进度并可选触发一次 progress 回调
+		_ = postJSON(server+"/worker/instances/"+fmt.Sprint(body.JobInstanceID)+"/progress", map[string]any{
+			"workerAddress":   workerAddr,
+			"progress":        50.0,
+			"progressMessage": "processing 50%",
+			"notifyCallback":  true,
+		})
+
+		time.Sleep(500 * time.Millisecond) // 模拟后段执行
 		result := fmt.Sprintf("done: jobParams=%s instanceParams=%s", body.JobParams, body.JobInstanceParams)
 		// 日志上报:服务端对齐 PowerJob 始终 200(不反压),失败可丢
 		postJSON(server+"/worker/instances/"+fmt.Sprint(body.JobInstanceID)+"/logs", map[string]any{
