@@ -13,7 +13,7 @@ services:
     environment:
       TP_JOB_DB_DRIVER: sqlite
       TZ: Asia/Shanghai
-      # TP_JOB_MYSQL_DSN: "user:pass@tcp(mysql:3306)/tp-job?charset=utf8mb4&parseTime=True&loc=Local"
+      # TP_JOB_MYSQL_DSN: "user:pass@tcp(mysql:3306)/tp_job?charset=utf8mb4&parseTime=True&loc=Local"
       # ⚠ 容器化部署:必须是 PowerJob Worker 可达地址,绝不能用 127.0.0.1(那是容器自身)
       # TP_JOB_POWERJOB_SERVER_ADDRESS: "tp-job:8080"
     # 生产用 release 配置(config.release.yaml:mode=release + 登录限流)。
@@ -21,6 +21,8 @@ services:
     # 管理员账户:首次启动 seed admin/admin123,登录后立即 Web 改密。
     command: ["-config", "config.release.yaml"]
     volumes:
+      # 注意:容器以非 root 用户 uid=10001(app) 运行;Linux 宿主机首次启动前请先执行:
+      #   mkdir -p data logs && chown -R 10001:10001 data logs
       - ../data:/app/data   # sqlite 数据持久化(切 mysql 后可移除)
       - ../logs:/app/logs   # 日志 + 实例日志持久化
     healthcheck:

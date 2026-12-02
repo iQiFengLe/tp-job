@@ -3,8 +3,8 @@
 # ---- stage 1: 构建前端管理台 ----
 FROM node:20-alpine AS web
 WORKDIR /web
-COPY web/package.json ./
-RUN npm install --no-audit --no-fund
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 # 产物位于 /web/dist
@@ -35,4 +35,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
   CMD wget --spider -q http://127.0.0.1:8080/health || exit 1
 ENTRYPOINT ["./tp-job"]
-CMD ["-config", "config.yaml"]
+CMD ["-config", "config.release.yaml"]
