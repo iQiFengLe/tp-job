@@ -1,12 +1,15 @@
 package dservice
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -340,5 +343,232 @@ func TestJobUpdateReschedules(t *testing.T) {
 	// 非法 cron → 报错
 	if err := jobSvc.Update(app.ID, j.ID, map[string]any{"schedule_expr": "not-a-cron"}); err == nil {
 		t.Fatal("非法 cron 应报错")
+	}
+}
+
+func TestJobCallbackHeadersCreateUpdateAndClear(t *testing.T) {
+	st, sch, _ := newSvc(t)
+	appSvc, jobSvc := NewAppService(st), NewJobService(st, sch)
+	app, _ := appSvc.Create("a", "p", 0)
+
+	// 创建带合法回调头 + retry_jitter
+	j := &domain.Job{
+		AppID: app.ID, Name: "j", ScheduleKind: "api", Enabled: true,
+		Options: domain.JobOptions{
+			RetryJitter:     "0.5:1",
+			CallbackHeaders: map[string]string{"x-api-key": "secret"},
+		}.JSON(),
+	}
+	if err := jobSvc.Create(j); err != nil {
+		t.Fatalf("Create 失败: %v", err)
+	}
+	got, _ := jobSvc.Get(app.ID, j.ID)
+	if !reflect.DeepEqual(got.ParseOptions().CallbackHeaders, map[string]string{"X-Api-Key": "secret"}) {
+		t.Fatalf("回调头应归一化落库: %+v", got.ParseOptions())
+	}
+
+	// 创建带非法保留头/空值 → ErrJobValidate
+	bad1 := &domain.Job{AppID: app.ID, Name: "bad1", ScheduleKind: "api",
+		Options: domain.JobOptions{CallbackHeaders: map[string]string{"Host": "evil"}}.JSON()}
+	if err := jobSvc.Create(bad1); !errors.Is(err, ErrJobValidate) {
+		t.Errorf("Host 保留头应返 ErrJobValidate, got %v", err)
+	}
+	bad2 := &domain.Job{AppID: app.ID, Name: "bad2", ScheduleKind: "api",
+		Options: domain.JobOptions{CallbackHeaders: map[string]string{"X-Empty": ""}}.JSON()}
+	if err := jobSvc.Create(bad2); !errors.Is(err, ErrJobValidate) {
+		t.Errorf("任务级空值头应返 ErrJobValidate, got %v", err)
+	}
+
+	// Update 仅改 callback_headers 时保留原 retry_jitter
+	if err := jobSvc.Update(app.ID, j.ID, map[string]any{
+		"callback_headers": map[string]string{"x-token": "t2"},
+	}); err != nil {
+		t.Fatalf("Update callback_headers 失败: %v", err)
+	}
+	got, _ = jobSvc.Get(app.ID, j.ID)
+	opts := got.ParseOptions()
+	if opts.RetryJitter != "0.5:1" || !reflect.DeepEqual(opts.CallbackHeaders, map[string]string{"X-Token": "t2"}) {
+		t.Fatalf("Update 应保留 retry_jitter 并更新 callback_headers: %+v", opts)
+	}
+
+	// Update 传空 map 清空 callback_headers
+	if err := jobSvc.Update(app.ID, j.ID, map[string]any{
+		"callback_headers": map[string]string{},
+	}); err != nil {
+		t.Fatalf("Update 清空 callback_headers 失败: %v", err)
+	}
+	got, _ = jobSvc.Get(app.ID, j.ID)
+	if len(got.ParseOptions().CallbackHeaders) != 0 {
+		t.Fatalf("传空 map 应清空 callback_headers: %+v", got.ParseOptions())
+	}
+
+	// Update 传非法头 → ErrJobValidate
+	if err := jobSvc.Update(app.ID, j.ID, map[string]any{
+		"callback_headers": map[string]string{"Content-Type": "text/plain"},
+	}); !errors.Is(err, ErrJobValidate) {
+		t.Errorf("Update 非法头应返 ErrJobValidate, got %v", err)
+	}
+}
+
+func TestJobTriggerReturnInstanceWithHeaders(t *testing.T) {
+	st, sch, _ := newSvc(t)
+	appSvc, jobSvc := NewAppService(st), NewJobService(st, sch)
+	app, _ := appSvc.Create("a", "p", 0)
+	j := &domain.Job{AppID: app.ID, Name: "j", ScheduleKind: "api", Enabled: true}
+	_ = jobSvc.Create(j)
+
+	id, err := jobSvc.TriggerReturnInstanceWithHeaders(app.ID, j.ID, 2, `{"f":1}`, 0,
+		map[string]string{"x-trace": "1", "X-Drop": ""}, "test")
+	if err != nil || id <= 0 {
+		t.Fatalf("TriggerReturnInstanceWithHeaders 失败: id=%d err=%v", id, err)
+	}
+	ins, _ := st.Instance.Get(id)
+	want := map[string]string{"X-Trace": "1", "X-Drop": ""}
+	if !reflect.DeepEqual(ins.ParseCallbackHeaders(), want) {
+		t.Fatalf("实例回调头落库不符: got=%v want=%v", ins.ParseCallbackHeaders(), want)
+	}
+
+	// 非法头返 ErrJobValidate
+	if _, err := jobSvc.TriggerReturnInstanceWithHeaders(app.ID, j.ID, 0, "", 0,
+		map[string]string{"Host": "x"}, "test"); !errors.Is(err, ErrJobValidate) {
+		t.Errorf("非法实例回调头应返 ErrJobValidate, got %v", err)
+	}
+}
+
+func TestInstanceReportProgressAndCallback(t *testing.T) {
+	st, sch, il := newSvc(t)
+	cbBuilder := dispatch.NewCallbackBuilder(true)
+	appSvc, jobSvc := NewAppService(st), NewJobService(st, sch)
+	insSvc := NewInstanceService(st, sch, il, cbBuilder)
+
+	app, _ := appSvc.Create("a", "p", 0)
+	j := &domain.Job{AppID: app.ID, Name: "j", ScheduleKind: "api", Enabled: true, CallbackURL: "http://biz/cb"}
+	_ = jobSvc.Create(j)
+	ins := &domain.Instance{JobID: j.ID, AppID: app.ID, Status: domain.StatusRunning, TriggerTime: time.Now()}
+	_ = st.Instance.Create(ins)
+
+	// 越界 / NaN 校验
+	for _, bad := range []float64{-1, 100.1, math.NaN(), math.Inf(1)} {
+		if err := insSvc.ReportProgress(ins.ID, ProgressUpdate{Progress: bad}); !errors.Is(err, ErrInstanceValidate) {
+			t.Errorf("progress=%v 应返 ErrInstanceValidate, got %v", bad, err)
+		}
+	}
+
+	// NotifyCallback=false: 更新并归一到 3 位小数, 不产回调
+	msg1 := "half"
+	if err := insSvc.ReportProgress(ins.ID, ProgressUpdate{
+		Progress: 33.3336, ProgressMessage: &msg1, NotifyCallback: false,
+	}); err != nil {
+		t.Fatalf("ReportProgress 失败: %v", err)
+	}
+	got, _ := insSvc.Get(ins.ID)
+	if got.Progress != 33.334 || got.ProgressMessage != "half" {
+		t.Fatalf("进度未按 3 位小数归一: %+v", got)
+	}
+	var cbs []domain.Callback
+	st.DB.Where("instance_id = ?", ins.ID).Find(&cbs)
+	if len(cbs) != 0 {
+		t.Fatalf("NotifyCallback=false 不应插回调, got %d", len(cbs))
+	}
+
+	// NotifyCallback=true: 更新进度+result 并写入 event_status=progress 回调(instance.status 仍为 running)
+	res2 := `{"part":2}`
+	if err := insSvc.ReportProgress(ins.ID, ProgressUpdate{
+		Progress: 66.5, Result: &res2, NotifyCallback: true,
+	}); err != nil {
+		t.Fatalf("ReportProgress notify 失败: %v", err)
+	}
+	st.DB.Where("instance_id = ?", ins.ID).Find(&cbs)
+	if len(cbs) != 1 || cbs[0].EventStatus != domain.CallbackEventProgress {
+		t.Fatalf("应写入 1 条 progress 回调, got %+v", cbs)
+	}
+	var payload struct {
+		EventStatus string `json:"event_status"`
+		Instance    struct {
+			Status          string  `json:"status"`
+			Progress        float64 `json:"progress"`
+			ProgressMessage string  `json:"progress_message"`
+			Result          string  `json:"result"`
+		} `json:"instance"`
+	}
+	if err := json.Unmarshal([]byte(cbs[0].Payload), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.EventStatus != "progress" || payload.Instance.Status != domain.StatusRunning ||
+		payload.Instance.Progress != 66.5 || payload.Instance.ProgressMessage != "half" || payload.Instance.Result != `{"part":2}` {
+		t.Fatalf("progress 回调 payload 不符: %+v", payload)
+	}
+
+	// 终态守护: success 后不再更新也不产回调
+	if err := insSvc.ReportStatus(ins.ID, domain.StatusSuccess, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	var countBefore int64
+	st.DB.Model(&domain.Callback{}).Where("instance_id = ?", ins.ID).Count(&countBefore)
+	if err := insSvc.ReportProgress(ins.ID, ProgressUpdate{Progress: 90, NotifyCallback: true}); err != nil {
+		t.Fatalf("终态后 ReportProgress 应静默返回 nil, got %v", err)
+	}
+	got, _ = insSvc.Get(ins.ID)
+	if got.Progress != 100 {
+		t.Fatalf("success 自动置 100 后不应被终态迟到进度覆盖, got %v", got.Progress)
+	}
+	var countAfter int64
+	st.DB.Model(&domain.Callback{}).Where("instance_id = ?", ins.ID).Count(&countAfter)
+	if countAfter != countBefore {
+		t.Fatalf("终态后 ReportProgress 不应新增回调: before=%d after=%d", countBefore, countAfter)
+	}
+}
+
+func TestInstanceReportStatusWithProgress(t *testing.T) {
+	st, sch, il := newSvc(t)
+	insSvc := NewInstanceService(st, sch, il, dispatch.NoopCallbackBuilder{})
+
+	ins1 := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusWaitingReceive, TriggerTime: time.Now()}
+	_ = st.Instance.Create(ins1)
+	p := 12.3456
+	m := "init"
+	if err := insSvc.ReportStatusWithProgress(ins1.ID, domain.StatusRunning, "", &p, &m); err != nil {
+		t.Fatal(err)
+	}
+	got1, _ := insSvc.Get(ins1.ID)
+	if got1.Progress != 12.346 || got1.ProgressMessage != "init" {
+		t.Fatalf("running 附带进度不符: %+v", got1)
+	}
+	// success 不传 progress 自动补 100
+	if err := insSvc.ReportStatusWithProgress(ins1.ID, domain.StatusSuccess, "ok", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	got1, _ = insSvc.Get(ins1.ID)
+	if got1.Progress != 100 {
+		t.Fatalf("success 未传 progress 应自动补 100, got %v", got1.Progress)
+	}
+
+	// failed 未传 progress 保留最后进度
+	ins2 := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusRunning, Progress: 45.5, TriggerTime: time.Now()}
+	_ = st.Instance.Create(ins2)
+	if err := insSvc.ReportStatusWithProgress(ins2.ID, domain.StatusFailed, "boom", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	got2, _ := insSvc.Get(ins2.ID)
+	if got2.Progress != 45.5 {
+		t.Fatalf("failed 应保留最后进度 45.5, got %v", got2.Progress)
+	}
+}
+
+func TestInstanceGetLatestByRootInApp(t *testing.T) {
+	st, sch, il := newSvc(t)
+	insSvc := NewInstanceService(st, sch, il, dispatch.NoopCallbackBuilder{})
+
+	root := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusFailed, TriggerTime: time.Now()}
+	_ = st.Instance.Create(root)
+	child := &domain.Instance{JobID: 1, AppID: 1, Status: domain.StatusRunning, RetryIndex: 1, RootInstanceID: root.ID, TriggerTime: time.Now()}
+	_ = st.Instance.Create(child)
+
+	got, err := insSvc.GetLatestByRootInApp(1, root.ID)
+	if err != nil || got.ID != child.ID {
+		t.Fatalf("应返最新子实例 %d, got=%v err=%v", child.ID, got, err)
+	}
+	if _, err := insSvc.GetLatestByRootInApp(2, root.ID); !errors.Is(err, ErrInstanceNotFound) {
+		t.Errorf("跨 app 应返 ErrInstanceNotFound, got %v", err)
 	}
 }

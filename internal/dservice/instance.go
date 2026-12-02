@@ -32,14 +32,69 @@ func NewInstanceService(st *repository.Store, sch *dispatch.Scheduler, il *insta
 	return &InstanceService{st: st, sch: sch, il: il, cbBuilder: cbBuilder}
 }
 
-// ReportStatus worker/管理端上报状态。
-//   - 白名单校验(防脏数据)
+// ProgressUpdate worker 上报实例进度的参数。
+type ProgressUpdate struct {
+	Progress        float64 // 0~100,服务端归一化至最多 3 位小数
+	ProgressMessage *string // nil=保持原值;非 nil=覆盖
+	Result          *string // nil=保持原值;非 nil=覆盖(便于 worker 在进度事件中附带业务数据)
+	NotifyCallback  bool    // true=同事务写入 event_status="progress" 回调;默认 false
+}
+
+// ReportProgress worker 上报运行中实例进度(不改变实例状态,受终态守护保护)。
+//   - 校验 progress ∈ [0,100] 且非 NaN/Inf,归一至最多 3 位小数
+//   - 实例不存在或已终态静默 no-op(不写进度、不产回调)
+//   - 仅当 NotifyCallback=true 且回调启用时同事务写入 event_status="progress" 回调
+func (s *InstanceService) ReportProgress(id int64, u ProgressUpdate) error {
+	norm, err := domain.NormalizeProgress(u.Progress)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInstanceValidate, err)
+	}
+	ins, err := s.st.Instance.Get(id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if domain.StatusTerminal(ins.Status) {
+		return nil // 终态短路:不更新进度、不产回调
+	}
+	var cb func(*domain.Instance) *domain.Callback
+	if u.NotifyCallback && s.cbBuilder != nil && s.cbBuilder.Enabled() {
+		job, _ := s.st.Job.Get(ins.AppID, ins.JobID) // 事务外预查(防连接池隔离/死锁)
+		cb = func(latest *domain.Instance) *domain.Callback {
+			return s.cbBuilder.Build(latest, job, domain.CallbackEventProgress)
+		}
+	}
+	_, err = s.st.Instance.UpdateProgressWithCallback(id, norm, u.ProgressMessage, u.Result, cb)
+	return err
+}
+
+// ReportStatus worker/管理端上报状态(不含进度字段的快捷入口)。
+func (s *InstanceService) ReportStatus(id int64, status, result string) error {
+	return s.ReportStatusWithProgress(id, status, result, nil, nil)
+}
+
+// ReportStatusWithProgress worker/管理端上报状态,可选附带进度与进度说明。
+//   - 白名单校验(防脏数据)+ 进度区间校验/3 位小数归一
+//   - 进入 success 终态且未显式传 progress 时自动置 100;failed/timeout 等保留最后上报进度
 //   - 终态守护(store 层):已终态不覆盖
 //   - 进入终态时 ReleaseInFlight 释放该实例占用的任务级槽(幂等)
 //   - 真状态变化(rows>0)时写 STATUS 事件到实例日志(状态变迁 old→new),补全单实例时间线
-func (s *InstanceService) ReportStatus(id int64, status, result string) error {
+func (s *InstanceService) ReportStatusWithProgress(id int64, status, result string, progress *float64, progressMsg *string) error {
 	if !domain.StatusValid(status) {
 		return fmt.Errorf("%w: 非法 status %q", ErrInstanceValidate, status)
+	}
+	var normPtr *float64
+	if progress != nil {
+		v, err := domain.NormalizeProgress(*progress)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInstanceValidate, err)
+		}
+		normPtr = &v
+	} else if status == domain.StatusSuccess {
+		v := 100.0
+		normPtr = &v
 	}
 	// 入口 Get 一次:供 oldStatus(变迁日志)与 statusCallbackFrom 复用,避免 cbBuilder 启用时二次查询。
 	// NotFound 静默——保持原"实例不存在即静默"语义(UpdateResultWithCallback 对不存在 id 本就 rows==0+nil err)。
@@ -52,7 +107,7 @@ func (s *InstanceService) ReportStatus(id int64, status, result string) error {
 	}
 	oldStatus := ins.Status
 	cb := s.statusCallbackFrom(ins, status)
-	rows, err := s.st.Instance.UpdateResultWithCallback(id, status, result, cb)
+	rows, err := s.st.Instance.UpdateResultWithProgressAndCallback(id, status, result, normPtr, progressMsg, cb)
 	if err != nil {
 		return err
 	}
@@ -240,6 +295,30 @@ func (s *InstanceService) Get(id int64) (*domain.Instance, error) {
 // 不校验 :iid 是否真属该 app;此处补齐,避免 app 角色越权读取其他 app 的实例/日志。
 func (s *InstanceService) GetInApp(appID, id int64) (*domain.Instance, error) {
 	ins, err := s.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if ins.AppID != appID {
+		return nil, ErrInstanceNotFound
+	}
+	return ins, nil
+}
+
+// GetLatestByRoot 按逻辑触发链首 rootID 取该重试链最新实例(包含链首自身)。
+func (s *InstanceService) GetLatestByRoot(rootID int64) (*domain.Instance, error) {
+	ins, err := s.st.Instance.GetLatestByRoot(rootID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrInstanceNotFound
+		}
+		return nil, err
+	}
+	return ins, nil
+}
+
+// GetLatestByRootInApp 同 GetLatestByRoot,并校验归属 appID(跨 app 返 ErrInstanceNotFound)。
+func (s *InstanceService) GetLatestByRootInApp(appID, rootID int64) (*domain.Instance, error) {
+	ins, err := s.GetLatestByRoot(rootID)
 	if err != nil {
 		return nil, err
 	}

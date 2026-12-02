@@ -98,6 +98,16 @@ func validateJob(j *domain.Job) error {
 			return errors.New("callback_url 必须是合法 http(s) URL")
 		}
 	}
+	// 回调 Headers(可选,存在 Job.Options JSON 中):任务级禁止空值,归一化后写回 Options
+	opts := j.ParseOptions()
+	if len(opts.CallbackHeaders) > 0 {
+		norm, err := domain.ValidateCallbackHeaders(opts.CallbackHeaders, false)
+		if err != nil {
+			return err
+		}
+		opts.CallbackHeaders = norm
+		j.Options = opts.JSON()
+	}
 	// 启用 + 自动调度类型必须有合法表达式(已过期的合法一次性 cron/run_at 例外:无未来触发仍允许,next_run 置 nil)
 	if j.Enabled && (j.ScheduleKind == "cron" || j.ScheduleKind == "fix_rate" ||
 		j.ScheduleKind == "fix_delay" || j.ScheduleKind == "delay" || j.ScheduleKind == "run_at") {
@@ -116,8 +126,8 @@ func (s *JobService) Update(appID, id int64, fields map[string]any) error {
 	if len(fields) == 0 {
 		return nil
 	}
-	// 调度字段变化需重算 next_run;重试选项变化需合并进 Options JSON——两者都要读现有 job,合并读一次。
-	if hasScheduleChange(fields) || hasRetryOptsChange(fields) {
+	// 调度字段变化需重算 next_run;扩展选项变化需合并进 Options JSON——两者都要读现有 job,合并读一次。
+	if hasScheduleChange(fields) || hasOptionsChange(fields) {
 		cur, err := s.Get(appID, id)
 		if err != nil {
 			return err
@@ -137,8 +147,10 @@ func (s *JobService) Update(appID, id int64, fields map[string]any) error {
 				fields["next_run_time"] = nil
 			}
 		}
-		if hasRetryOptsChange(fields) {
-			mergeRetryOpts(cur, fields) // retry_jitter/retry_max_backoff_sec → options,删临时 key
+		if hasOptionsChange(fields) {
+			if err := mergeJobOpts(cur, fields); err != nil {
+				return fmt.Errorf("%w: %v", ErrJobValidate, err)
+			}
 		}
 	}
 	if err := s.st.Job.Update(id, fields); err != nil {
@@ -161,17 +173,18 @@ func hasScheduleChange(fields map[string]any) bool {
 	return false
 }
 
-// hasRetryOptsChange 判断是否含重试选项字段(retry_jitter/retry_max_backoff_sec)。
-// 这两项不是 DB 列,需在 mergeRetryOpts 里合并进 Options JSON 后删除,不能直传 store.Update。
-func hasRetryOptsChange(fields map[string]any) bool {
+// hasOptionsChange 判断是否含扩展选项字段(retry_jitter/retry_max_backoff_sec/callback_headers)。
+// 这些项不是 DB 独立列,需在 mergeJobOpts 里合并进 Options JSON 后删除,不能直传 store.Update。
+func hasOptionsChange(fields map[string]any) bool {
 	_, ok1 := fields["retry_jitter"]
 	_, ok2 := fields["retry_max_backoff_sec"]
-	return ok1 || ok2
+	_, ok3 := fields["callback_headers"]
+	return ok1 || ok2 || ok3
 }
 
-// mergeRetryOpts 把 fields 里的 retry_jitter/retry_max_backoff_sec 合并进 cur.Options 后重 marshal
-// 写入 fields["options"],并删除两个临时 key。部分更新语义:只改其一时另一项保留(读 cur 原值)。
-func mergeRetryOpts(cur *domain.Job, fields map[string]any) {
+// mergeJobOpts 把 fields 里的 retry_jitter/retry_max_backoff_sec/callback_headers 合并进 cur.Options
+// 后重 marshal 写入 fields["options"],并删除临时 key。部分更新语义:只改其一时其余项保留(读 cur 原值)。
+func mergeJobOpts(cur *domain.Job, fields map[string]any) error {
 	opts := cur.ParseOptions()
 	if v, ok := fields["retry_jitter"]; ok {
 		if s, ok := v.(string); ok {
@@ -183,7 +196,20 @@ func mergeRetryOpts(cur *domain.Job, fields map[string]any) {
 		opts.RetryMaxBackoffSec = toInt(v)
 		delete(fields, "retry_max_backoff_sec")
 	}
+	if v, ok := fields["callback_headers"]; ok {
+		hdrs, ok := v.(map[string]string)
+		if !ok && v != nil {
+			return errors.New("callback_headers 类型非法")
+		}
+		norm, err := domain.ValidateCallbackHeaders(hdrs, false)
+		if err != nil {
+			return err
+		}
+		opts.CallbackHeaders = norm // 空 map 返回 nil → 清空
+		delete(fields, "callback_headers")
+	}
 	fields["options"] = opts.JSON()
+	return nil
 }
 
 // applyJobFields 把 fields(db 列名→值)覆盖到 job 副本,供 Update 重算/校验读取合并后的状态。
@@ -300,9 +326,23 @@ func (s *JobService) Trigger(appID, id int64, priority int, instanceParams, sour
 // TriggerReturnInstance 同 Trigger,但返回创建的实例 ID 并支持 delayMS 延迟(对齐 PowerJob OpenAPI
 // runJob):外部业务客户端需立即拿到 instanceId 追踪执行;delayMS>0 时立即返回 ID、延迟到点派发。
 func (s *JobService) TriggerReturnInstance(appID, id int64, priority int, instanceParams string, delayMS int64, source string) (int64, error) {
+	return s.TriggerReturnInstanceWithHeaders(appID, id, priority, instanceParams, delayMS, nil, source)
+}
+
+// TriggerReturnInstanceWithHeaders 同 TriggerReturnInstance,额外支持实例级 callbackHeaders 覆盖
+// (允许 value="" 删除任务级同名默认头);校验并编码后独立存入实例表,不泄露给 worker。
+func (s *JobService) TriggerReturnInstanceWithHeaders(appID, id int64, priority int, instanceParams string, delayMS int64, callbackHeaders map[string]string, source string) (int64, error) {
 	job, err := s.Get(appID, id)
 	if err != nil {
 		return 0, err
 	}
-	return s.sch.SubmitManualDelayed(job, priority, instanceParams, time.Duration(delayMS)*time.Millisecond, source)
+	var encodedHeaders string
+	if len(callbackHeaders) > 0 {
+		norm, err := domain.ValidateCallbackHeaders(callbackHeaders, true)
+		if err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrJobValidate, err)
+		}
+		encodedHeaders = domain.EncodeCallbackHeaders(norm)
+	}
+	return s.sch.SubmitManualWithOptions(job, priority, instanceParams, time.Duration(delayMS)*time.Millisecond, encodedHeaders, source)
 }
