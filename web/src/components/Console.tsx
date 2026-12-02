@@ -53,11 +53,18 @@ export default function Console(props: {
       const data = await api.apps.list({ page: 1, size: 200 });
       const list = data.list || [];
       setApps(list);
-      // 选中 app 不在列表(被删/首次/历史残留)→ 回退首个并持久化,避免落到无效 id
-      if (list.length && !list.some((a) => a.id === selectedAppId)) {
-        setSelectedAppId(list[0].id);
+      // 选中 app 不在列表(被删/首次/历史残留)→ 回退首个或清空,避免落到无效 id(用函数式更新防闭包过期)
+      setSelectedAppId((prev) => {
+        if (list.length === 0) {
+          localStorage.removeItem(SELECTED_APP_KEY);
+          return undefined;
+        }
+        if (prev != null && list.some((a) => a.id === prev)) {
+          return prev;
+        }
         localStorage.setItem(SELECTED_APP_KEY, String(list[0].id));
-      }
+        return list[0].id;
+      });
     } catch (error) {
       handleError(error);
     } finally {
@@ -167,6 +174,8 @@ export default function Console(props: {
       </Layout>
       <AccountModal
         open={accountOpen}
+        role={me.role}
+        appId={me.app_id}
         username={me.username}
         onUsernameChanged={props.onUsernameChange}
         onClose={() => setAccountOpen(false)}

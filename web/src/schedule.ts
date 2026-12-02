@@ -20,7 +20,7 @@ export const isAutoKind = (k: ScheduleKind | undefined): boolean => !!k && (AUTO
 export function scheduleExprFromForm(kind: ScheduleKind | undefined, expr: unknown, runAt: unknown): string | undefined {
   switch (kind) {
     case 'cron':
-      return (expr as string) || undefined;
+      return expr === undefined || expr === null || expr === '' ? undefined : String(expr).trim() || undefined;
     case 'fix_rate':
     case 'fix_delay':
     case 'delay':

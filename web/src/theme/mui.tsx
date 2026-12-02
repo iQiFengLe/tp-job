@@ -61,8 +61,11 @@ const showInsetEffect: WaveConfig['showEffect'] = (node, { event, component }) =
 
     // Motion
     raf(() => {
+        const cleanup = () => holder.remove();
+        const fallback = window.setTimeout(cleanup, 1200);
         dot.ontransitionend = () => {
-            holder.remove();
+            window.clearTimeout(fallback);
+            cleanup();
         };
 
         dot.style.width = '200px';

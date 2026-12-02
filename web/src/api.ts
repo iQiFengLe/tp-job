@@ -51,22 +51,37 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
   onUnauthorized = fn;
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(
+  path: string,
+  init: RequestInit = {},
+  opts: { skipUnauthorized?: boolean } = {},
+): Promise<T> {
+  const sentToken = authToken;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((init.headers as Record<string, string>) || {}),
   };
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+  if (sentToken) headers['Authorization'] = `Bearer ${sentToken}`;
   const res = await fetch(path, { ...init, headers });
   const text = await res.text();
-  const body = text ? (JSON.parse(text) as ApiBody<T>) : undefined;
+  let body: ApiBody<T> | undefined;
+  if (text) {
+    try {
+      body = JSON.parse(text) as ApiBody<T>;
+    } catch {
+      body = undefined;
+    }
+  }
   if (res.status === 401) {
-    clearToken();
-    onUnauthorized?.();
+    if (!opts.skipUnauthorized && authToken === sentToken) {
+      clearToken();
+      onUnauthorized?.();
+    }
     throw new ApiError(body?.msg || '认证已失效,请重新登录', 401, body?.code);
   }
   if (!res.ok || !body || body.code !== 0) {
-    throw new ApiError(body?.msg || res.statusText || '请求失败', res.status, body?.code);
+    const fallback = text && !body ? text.slice(0, 120) : res.statusText || '请求失败';
+    throw new ApiError(body?.msg || fallback, res.status, body?.code);
   }
   return body.data;
 }
@@ -89,8 +104,8 @@ export const api = {
 
   auth: {
     login: (values: LoginReq) =>
-      request<LoginResp>('/api/auth/login', { method: 'POST', body: JSON.stringify(values) }),
-    autoLogin: () => request<LoginResp>('/api/auth/auto-login', { method: 'POST' }),
+      request<LoginResp>('/api/auth/login', { method: 'POST', body: JSON.stringify(values) }, { skipUnauthorized: true }),
+    autoLogin: () => request<LoginResp>('/api/auth/auto-login', { method: 'POST' }, { skipUnauthorized: true }),
     me: () => request<MeResp>('/api/auth/me'),
     logout: () => request<{ logged_out: boolean }>('/api/auth/logout', { method: 'POST' }),
   },
@@ -122,10 +137,10 @@ export const api = {
       request<{ id: number }>(`/api/apps/${appId}/jobs/${id}`, { method: 'PUT', body: JSON.stringify(values) }),
     remove: (appId: number, id: number) =>
       request<{ id: number }>(`/api/apps/${appId}/jobs/${id}`, { method: 'DELETE' }),
-    trigger: (appId: number, id: number, params: { priority?: number; instance_params?: string }) =>
-      request<{ id: number; triggered: boolean; priority: number }>(
-        `/api/apps/${appId}/jobs/${id}/trigger${qs(params)}`,
-        { method: 'POST' },
+    trigger: (appId: number, id: number, params: { priority?: number; instance_params?: string; callback_headers?: Record<string, string> }) =>
+      request<{ id: number; instance_id: number; triggered: boolean; priority: number }>(
+        `/api/apps/${appId}/jobs/${id}/trigger`,
+        { method: 'POST', body: JSON.stringify(params) },
       ),
     importPowerJob: (appId: number, req: ImportPowerJobReq) =>
       request<ImportPowerJobResp>(`/api/apps/${appId}/jobs/import-powerjob`, {

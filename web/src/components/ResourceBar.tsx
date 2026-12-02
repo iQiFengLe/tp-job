@@ -14,11 +14,11 @@ function ResRow(props: { name: string; pct: number | null; text: string }) {
     <div className="res-row">
       <span className="res-name">{props.name}</span>
       <Progress
-        percent={has ? Math.min(100, Math.round(props.pct as number)) : 0}
+        percent={has ? Math.min(100, Math.max(0, Math.round(props.pct as number))) : 0}
         size="small"
         showInfo={false}
         strokeColor={has ? healthColor(props.pct as number) : '#d9d9d9'}
-        trailColor="rgba(128, 128, 128, 0.15)"
+        railColor="rgba(128, 128, 128, 0.15)"
       />
       <span className="res-val">{props.text}</span>
     </div>
@@ -26,19 +26,20 @@ function ResRow(props: { name: string; pct: number | null; text: string }) {
 }
 
 // Worker 资源条单元格:CPU/内存/磁盘 三条紧凑进度条竖排,替代旧版纯文字 "2.3/8核"。
-// 无上报数据时 pct=null,进度条空、文本显示 "-"。
+// 无上报数据或异常负值(如 Windows cpuLoad=-1)时 pct=null,进度条空、文本显示 "-"。
 export default function ResourceBar(props: { worker: WorkerView }) {
   const w = props.worker;
-  const cpuPct = w.cpu_processors ? ((w.cpu_load ?? 0) / w.cpu_processors) * 100 : null;
-  const memPct = w.jvm_memory_usage != null ? w.jvm_memory_usage * 100 : null;
-  const diskPct = w.disk_usage != null ? w.disk_usage * 100 : null;
+  const hasCpu = Boolean(w.cpu_processors) && w.cpu_load != null && w.cpu_load >= 0;
+  const cpuPct = hasCpu ? ((w.cpu_load as number) / (w.cpu_processors as number)) * 100 : null;
+  const memPct = w.jvm_memory_usage != null && w.jvm_memory_usage >= 0 ? w.jvm_memory_usage * 100 : null;
+  const diskPct = w.disk_usage != null && w.disk_usage >= 0 ? w.disk_usage * 100 : null;
 
   return (
     <div className="res-cell">
       <ResRow
         name="CPU"
         pct={cpuPct}
-        text={w.cpu_processors ? `${(w.cpu_load ?? 0).toFixed(1)} / ${w.cpu_processors}核` : '-'}
+        text={hasCpu ? `${(w.cpu_load as number).toFixed(1)} / ${w.cpu_processors}核` : '-'}
       />
       <ResRow
         name="内存"

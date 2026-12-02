@@ -54,7 +54,7 @@ export default function JobDetailDrawer(props: { job?: JobView; onClose: () => v
           </Descriptions.Item>
           <Descriptions.Item label="生效窗口">
             {(job.start_time || job.end_time)
-              ? `${formatTime(job.start_time) || '无起始'} ~ ${formatTime(job.end_time) || '无截止'}`
+              ? `${job.start_time ? formatTime(job.start_time) : '无起始'} ~ ${job.end_time ? formatTime(job.end_time) : '无截止'}`
               : '-'}
           </Descriptions.Item>
           <Descriptions.Item label="下次执行">{formatTime(job.next_run_time)}</Descriptions.Item>

@@ -1,7 +1,7 @@
 import {CloudSyncOutlined} from '@ant-design/icons';
 import {App as AntApp, Alert, Button, Form, Input, Modal, Space, Statistic, Table, Tag, type FormInstance} from 'antd';
 import type {ColumnsType} from 'antd/es/table';
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import {api} from '../api';
 import type {ImportPowerJobItem, ImportPowerJobReq, ImportPowerJobResp} from '../types';
 
@@ -29,11 +29,13 @@ export default function ImportPowerJobModal(props: {
     // 缓存预览时的请求参数:确认导入时 Form 已卸载(preserve={false} 清空字段),
     // 再 validateFields 拿不到值会触发 undefined.trim() 报错;且预览后表单不可改,确认本就该用同一份参数。
     const [reqValues, setReqValues] = useState<ImportPowerJobReq>();
+    const [previewAppId, setPreviewAppId] = useState<number>();
 
     const reset = () => {
         setStep('form');
         setResult(undefined);
         setReqValues(undefined);
+        setPreviewAppId(undefined);
         (form as FormInstance).resetFields();
     };
     const close = () => {
@@ -41,13 +43,37 @@ export default function ImportPowerJobModal(props: {
         props.onClose();
     };
 
+    // 预览期若外部切换了 appId,自动重置回表单避免把旧 app 的冲突预览误导入到新 app
+    useEffect(() => {
+        if (previewAppId !== undefined && props.appId !== previewAppId) {
+            setStep('form');
+            setResult(undefined);
+            setPreviewAppId(undefined);
+        }
+    }, [props.appId, previewAppId]);
+
+    // 从预览点「返回修改」切回表单时,回填上次填写的参数(保留用户输入)
+    useEffect(() => {
+        if (step === 'form' && reqValues) {
+            form.setFieldsValue({
+                server_address: reqValues.server_address,
+                app_name: reqValues.app_name,
+                password: reqValues.password,
+                token: reqValues.token,
+            });
+        }
+    }, [step, reqValues, form]);
+
     const callApi = (dryRun: boolean) => async () => {
         if (!props.appId) return;
-        // 预览:从 Form 取值并 trim 后缓存(Form 此时尚挂载)。确认导入:复用预览参数——此时 Form 已卸载,
-        // preserve={false} 清空了字段,validateFields 返回 undefined 字段,.trim() 报错。
         let req: ImportPowerJobReq;
         if (dryRun) {
-            const v = await form.validateFields();
+            let v: {server_address: string; app_name: string; password?: string; token?: string};
+            try {
+                v = await form.validateFields();
+            } catch {
+                return;
+            }
             req = {
                 server_address: v.server_address.trim(),
                 app_name: v.app_name.trim(),
@@ -57,7 +83,7 @@ export default function ImportPowerJobModal(props: {
             };
             setReqValues(req);
         } else {
-            if (!reqValues) return;
+            if (!reqValues || previewAppId !== props.appId) return;
             req = {...reqValues, dry_run: false};
         }
         setLoading(true);
@@ -65,6 +91,7 @@ export default function ImportPowerJobModal(props: {
             const resp = await api.jobs.importPowerJob(props.appId, req);
             if (dryRun) {
                 setResult(resp);
+                setPreviewAppId(props.appId);
                 setStep('preview');
             } else {
                 message.success(`导入完成:新增 ${resp.imported},更新 ${resp.updated},跳过 ${resp.skipped}`);
@@ -123,7 +150,7 @@ export default function ImportPowerJobModal(props: {
             open={props.open}
             onCancel={close}
             width={880}
-            destroyOnClose
+            destroyOnHidden
             footer={
                 step === 'form' ? (
                     <Space>
@@ -185,7 +212,7 @@ export default function ImportPowerJobModal(props: {
                             />
                         )}
                         <Table
-                            rowKey={(r) => `${r.name}|${r.schedule_kind}|${r.schedule_expr}`}
+                            rowKey={(r, idx) => `${idx ?? 0}|${r.name}|${r.schedule_kind}|${r.schedule_expr}`}
                             size="small"
                             columns={columns}
                             dataSource={result.preview}

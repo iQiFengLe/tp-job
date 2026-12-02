@@ -1,7 +1,7 @@
 import { CheckCircleOutlined, FileTextOutlined, FlagOutlined, InfoCircleOutlined, RedoOutlined, ReloadOutlined, StopOutlined, SyncOutlined, UnorderedListOutlined, WarningOutlined } from '@ant-design/icons';
 import { App as AntApp, Button, InputNumber, Modal, Popconfirm, Progress, Select, Space, Table, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { PAGE_SIZE, formatDuration, formatTime, statusLabel, statusOptions, triggerTypeLabel } from '../lib';
 import { scheduleKindOptions } from '../schedule';
@@ -58,52 +58,82 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
   const [priorityOpen, setPriorityOpen] = useState(false);
   const [priorityTarget, setPriorityTarget] = useState<InstanceView>();
   const [priorityValue, setPriorityValue] = useState(0);
+  const [savingPriority, setSavingPriority] = useState(false);
+  const listSeqRef = useRef(0);
+  const statsSeqRef = useRef(0);
+  const logSeqRef = useRef(0);
   const { message } = AntApp.useApp();
 
-  const load = async (p = page, s = size) => {
-    if (!props.appId) return;
+  const load = async (p = page, s = size, targetAppId = props.appId, targetFilters = filters) => {
+    if (!targetAppId) return;
+    const seq = ++listSeqRef.current;
     setLoading(true);
     try {
-      const data = await api.instances.list(props.appId, { ...filters, page: p, size: s });
+      const data = await api.instances.list(targetAppId, { ...targetFilters, page: p, size: s });
+      if (seq !== listSeqRef.current) return;
       setList(data.list || []);
       setTotal(data.total);
     } catch (error) {
-      props.onError(error);
+      if (seq === listSeqRef.current) props.onError(error);
     } finally {
-      setLoading(false);
+      if (seq === listSeqRef.current) setLoading(false);
     }
   };
 
   // 取近 24h 状态分组计数,独立于列表分页与筛选(始终代表应用整体)。
-  const loadStats = async () => {
-    if (!props.appId) return;
+  const loadStats = async (targetAppId = props.appId) => {
+    if (!targetAppId) return;
+    const seq = ++statsSeqRef.current;
     try {
-      setStats(await api.instances.stats(props.appId, 24));
+      const data = await api.instances.stats(targetAppId, 24);
+      if (seq !== statsSeqRef.current) return;
+      setStats(data);
     } catch {
       // 分布条非关键,失败静默(列表请求已会报错)
     }
   };
 
+  // 切换 appId 时清空筛选、详情、日志与旧列表,防止用旧 app 的 job_id 查新 app
   useEffect(() => {
+    listSeqRef.current += 1;
+    statsSeqRef.current += 1;
+    logSeqRef.current += 1;
+    setFilters({});
     setPage(1);
-    if (props.appId) void load(1, size);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.appId, filters.job_id, filters.status, filters.root_instance_id]);
-
-  useEffect(() => {
-    if (props.appId) void loadStats();
+    setList([]);
+    setTotal(0);
+    setStats(null);
+    setDetailInstance(undefined);
+    setLogOpen(false);
+    setLogLines([]);
+    setPriorityOpen(false);
+    setPriorityTarget(undefined);
+    if (props.appId) void loadStats(props.appId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.appId]);
 
+  useEffect(() => {
+    setPage(1);
+    if (!props.appId) return;
+    // 对数字输入框筛选项做 250ms 防抖,避免连续击键并发请求乱序覆盖
+    const timer = setTimeout(() => {
+      void load(1, size, props.appId, filters);
+    }, filters.job_id !== undefined || filters.root_instance_id !== undefined ? 250 : 0);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.appId, filters.job_id, filters.status, filters.root_instance_id]);
+
   const openLogs = async (instance: InstanceView) => {
     if (!props.appId) return;
+    const seq = ++logSeqRef.current;
     try {
       const data = await api.instances.logs(props.appId, instance.id, { limit: 500 });
+      if (seq !== logSeqRef.current) return;
       setLogLines(data.lines || []);
       setLogTitle(`实例 ${instance.id} 日志(共 ${data.total} 行)`);
       setLogOpen(true);
     } catch (error) {
-      props.onError(error);
+      if (seq === logSeqRef.current) props.onError(error);
     }
   };
 
@@ -139,14 +169,17 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
 
   const submitPriority = async () => {
     if (!props.appId || !priorityTarget) return;
+    setSavingPriority(true);
     try {
       await api.instances.updatePriority(props.appId, priorityTarget.id, priorityValue);
       message.success(`实例 ${priorityTarget.id} 优先级已更新为 ${priorityValue}`);
       setPriorityOpen(false);
-      load();
-      loadStats();
+      void load();
+      void loadStats();
     } catch (error) {
       props.onError(error);
+    } finally {
+      setSavingPriority(false);
     }
   };
 
@@ -179,7 +212,13 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
       width: 150,
       render: (v: number | undefined, record) => {
         const pct = v ?? 0;
-        const bar = <Progress percent={pct} size="small" status={record.status === 'failed' || record.status === 'timeout' ? 'exception' : undefined} />;
+        const progressStatus =
+          record.status === 'failed' || record.status === 'timeout'
+            ? 'exception'
+            : record.status === 'success'
+              ? 'success'
+              : 'normal';
+        const bar = <Progress percent={pct} size="small" status={progressStatus} format={(p) => `${p ?? 0}%`} />;
         return record.progress_message ? <Tooltip title={record.progress_message}>{bar}</Tooltip> : bar;
       },
     },
@@ -318,11 +357,12 @@ export default function InstancesView(props: { appId?: number; onError: (error: 
       <Modal
         title={`调整实例 ${priorityTarget?.id} 优先级`}
         open={priorityOpen}
+        confirmLoading={savingPriority}
         onOk={submitPriority}
         onCancel={() => setPriorityOpen(false)}
         okText="保存"
         cancelText="取消"
-        destroyOnClose
+        destroyOnHidden
       >
         <div style={{ marginBottom: 8 }}>
           <Text type="secondary">数值越大越优先(可为负);仅排队中实例可调,已派发则调整无意义。</Text>

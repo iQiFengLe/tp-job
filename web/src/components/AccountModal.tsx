@@ -3,40 +3,49 @@ import { App as AntApp, Form, Input, Modal, Tabs, type FormInstance, type TabsPr
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import { useErrorHandler } from '../hooks';
-import type { AccountChangePasswordReq, AccountUpdateProfileReq } from '../types';
+import type { AccountChangePasswordReq, AccountUpdateProfileReq, Role } from '../types';
 
 interface AccountModalProps {
   open: boolean;
+  role: Role;
+  appId?: number;
   username: string;
   onUsernameChanged: (username: string) => void;
   onClose: () => void;
 }
 
 export default function AccountModal(props: AccountModalProps) {
+  const isAdmin = props.role === 'admin';
+  const defaultTab = isAdmin ? 'profile' : 'password';
   const handleError = useErrorHandler();
   const { message } = AntApp.useApp();
   const [profileForm] = Form.useForm<AccountUpdateProfileReq>();
   const [passwordForm] = Form.useForm<AccountChangePasswordReq & { confirm: string }>();
-  const [activeKey, setActiveKey] = useState('profile');
+  const [activeKey, setActiveKey] = useState(defaultTab);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
 
-  // Modal open 变化时同步表单:打开预填用户名,关闭清空两个表单(避免密码残留)。
+  // Modal open 变化时同步表单与激活页签:打开预填用户名,关闭清空两个表单(避免密码残留)。
   useEffect(() => {
     if (props.open) {
-      profileForm.setFieldValue('username', props.username);
+      setActiveKey(isAdmin ? 'profile' : 'password');
+      if (isAdmin) {
+        profileForm.setFieldValue('username', props.username);
+      }
     } else {
+      setActiveKey(isAdmin ? 'profile' : 'password');
       (profileForm as FormInstance).resetFields();
       (passwordForm as FormInstance).resetFields();
     }
-  }, [props.open, props.username, profileForm, passwordForm]);
+  }, [props.open, props.username, isAdmin, profileForm, passwordForm]);
 
   const submitProfile = async (values: AccountUpdateProfileReq) => {
+    const trimmed = values.username.trim();
     setSavingProfile(true);
     try {
-      await api.account.updateProfile({ username: values.username });
+      await api.account.updateProfile({ username: trimmed });
       message.success('用户名已更新,下次登录请使用新用户名');
-      props.onUsernameChanged(values.username);
+      props.onUsernameChanged(trimmed);
       props.onClose();
     } catch (error) {
       handleError(error);
@@ -48,7 +57,13 @@ export default function AccountModal(props: AccountModalProps) {
   const submitPassword = async (values: AccountChangePasswordReq) => {
     setSavingPassword(true);
     try {
-      await api.account.changePassword({ old_password: values.old_password, new_password: values.new_password });
+      if (isAdmin) {
+        await api.account.changePassword({ old_password: values.old_password, new_password: values.new_password });
+      } else if (props.appId) {
+        await api.apps.update(props.appId, { old_password: values.old_password, password: values.new_password });
+      } else {
+        return;
+      }
       message.success('密码已更新');
       props.onClose();
     } catch (error) {
@@ -59,33 +74,37 @@ export default function AccountModal(props: AccountModalProps) {
   };
 
   const tabs: TabsProps['items'] = [
-    {
-      key: 'profile',
-      label: (
-        <span>
-          <UserOutlined /> 用户名
-        </span>
-      ),
-      children: (
-        <Form<AccountUpdateProfileReq>
-          form={profileForm}
-          layout="vertical"
-          onFinish={submitProfile}
-          preserve={false}
-        >
-          <Form.Item
-            name="username"
-            label="用户名"
-            rules={[
-              { required: true, message: '请输入用户名' },
-              { min: 3, message: '用户名至少 3 个字符' },
-            ]}
-          >
-            <Input autoComplete="username" />
-          </Form.Item>
-        </Form>
-      ),
-    },
+    ...(isAdmin
+      ? [
+          {
+            key: 'profile',
+            label: (
+              <span>
+                <UserOutlined /> 用户名
+              </span>
+            ),
+            children: (
+              <Form<AccountUpdateProfileReq>
+                form={profileForm}
+                layout="vertical"
+                onFinish={submitProfile}
+                preserve={false}
+              >
+                <Form.Item
+                  name="username"
+                  label="用户名"
+                  rules={[
+                    { required: true, whitespace: true, message: '请输入用户名' },
+                    { min: 3, message: '用户名至少 3 个字符' },
+                  ]}
+                >
+                  <Input autoComplete="username" />
+                </Form.Item>
+              </Form>
+            ),
+          },
+        ]
+      : []),
     {
       key: 'password',
       label: (

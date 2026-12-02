@@ -71,6 +71,7 @@ export interface AppCreateValues {
 
 export interface AppUpdateValues {
   app_name?: string;
+  old_password?: string;
   password?: string;
   status?: number;
 }

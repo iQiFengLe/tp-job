@@ -21,6 +21,7 @@ export default function AppsView(props: {
   const [form] = Form.useForm();
   const [modalOpen, setModalOpen] = useState(false);
   const [editingApp, setEditingApp] = useState<AppView>();
+  const [submitting, setSubmitting] = useState(false);
 
   const openCreate = () => {
     setEditingApp(undefined);
@@ -31,12 +32,20 @@ export default function AppsView(props: {
 
   const openEdit = (app: AppView) => {
     setEditingApp(app);
+    // 必须先 resetFields 清空上一次残留的 password,防跨应用编辑时误把前一个应用的密码覆盖到新编辑的应用上
+    form.resetFields();
     form.setFieldsValue({ app_name: app.app_name, status: app.status });
     setModalOpen(true);
   };
 
   const submit = async () => {
-    const values = await form.validateFields();
+    let values: Record<string, unknown>;
+    try {
+      values = await form.validateFields();
+    } catch {
+      return;
+    }
+    setSubmitting(true);
     try {
       if (editingApp) {
         await api.apps.update(editingApp.id, compactObject(values));
@@ -49,6 +58,8 @@ export default function AppsView(props: {
       props.onReload();
     } catch (error) {
       props.onError(error);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -139,7 +150,7 @@ export default function AppsView(props: {
         <Table rowKey="id" columns={columns} dataSource={props.apps} loading={props.loading} pagination={false} scroll={{ x: 1000 }} />
       </SectionCard>
 
-      <Modal title={editingApp ? '编辑应用' : '新建应用'} open={modalOpen} onOk={submit} onCancel={() => setModalOpen(false)} destroyOnHidden>
+      <Modal title={editingApp ? '编辑应用' : '新建应用'} open={modalOpen} confirmLoading={submitting} onOk={submit} onCancel={() => setModalOpen(false)} destroyOnHidden>
         <Form form={form} layout="vertical">
           <Form.Item name="app_name" label="应用名称" rules={[{ required: true, message: '请输入应用名称' }]}>
             <Input />

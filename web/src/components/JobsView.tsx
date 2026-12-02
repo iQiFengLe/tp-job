@@ -2,7 +2,7 @@ import { CheckCircleOutlined, ClockCircleOutlined, CloudSyncOutlined, DeleteOutl
 import { App as AntApp, Button, Form, Popconfirm, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { PAGE_SIZE, compactObject, formatTime } from '../lib';
 import { formatScheduleExpr, isAutoKind, scheduleExprFromForm, scheduleKindOptions } from '../schedule';
@@ -25,30 +25,37 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
     const [page, setPage] = useState(1);
     const [size, setSize] = useState(PAGE_SIZE);
     const [loading, setLoading] = useState(false);
+    const [submitting, setSubmitting] = useState(false);
     const [modalOpen, setModalOpen] = useState(false);
     const [editingJob, setEditingJob] = useState<JobView>();
     const [detailJob, setDetailJob] = useState<JobView>();
     const [importOpen, setImportOpen] = useState(false);
+    const loadSeqRef = useRef(0);
+    const allSeqRef = useRef(0);
 
-    const load = async (p = page, s = size) => {
-        if (!props.appId) return;
+    const load = async (p = page, s = size, targetAppId = props.appId) => {
+        if (!targetAppId) return;
+        const seq = ++loadSeqRef.current;
         setLoading(true);
         try {
-            const data = await api.jobs.list(props.appId, { page: p, size: s });
+            const data = await api.jobs.list(targetAppId, { page: p, size: s });
+            if (seq !== loadSeqRef.current) return;
             setJobs(data.list || []);
             setTotal(data.total);
         } catch (error) {
-            props.onError(error);
+            if (seq === loadSeqRef.current) props.onError(error);
         } finally {
-            setLoading(false);
+            if (seq === loadSeqRef.current) setLoading(false);
         }
     };
 
     // 取一批任务用于 KPI 聚合(启用/停用/自动调度数),独立于分页列表
-    const loadAll = async () => {
-        if (!props.appId) return;
+    const loadAll = async (targetAppId = props.appId) => {
+        if (!targetAppId) return;
+        const seq = ++allSeqRef.current;
         try {
-            const data = await api.jobs.list(props.appId, { page: 1, size: 200 });
+            const data = await api.jobs.list(targetAppId, { page: 1, size: 200 });
+            if (seq !== allSeqRef.current) return;
             setAllJobs(data.list || []);
         } catch {
             // KPI 非关键,失败静默
@@ -56,15 +63,23 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
     };
 
     const refresh = () => {
-        load();
-        loadAll();
+        void load();
+        void loadAll();
     };
 
     useEffect(() => {
+        loadSeqRef.current += 1;
+        allSeqRef.current += 1;
         setPage(1);
+        setJobs([]);
+        setAllJobs([]);
+        setTotal(0);
+        setDetailJob(undefined);
+        setModalOpen(false);
+        setImportOpen(false);
         if (props.appId) {
-            void load(1, size);
-            void loadAll();
+            void load(1, size, props.appId);
+            void loadAll(props.appId);
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [props.appId]);
@@ -102,12 +117,18 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
 
     const submit = async () => {
         if (!props.appId) return;
-        const raw = await form.validateFields();
+        let raw: Record<string, unknown>;
+        try {
+            raw = await form.validateFields();
+        } catch {
+            return;
+        }
         // schedule_expr 按 kind 整理:run_at→ISO;fix_rate/fix_delay/delay→String(number);cron→原值;api→忽略
-        const expr = scheduleExprFromForm(raw.schedule_kind, raw.schedule_expr, raw.run_at);
+        const kind = raw.schedule_kind as JobCreateValues['schedule_kind'];
+        const expr = scheduleExprFromForm(kind, raw.schedule_expr, raw.run_at);
         // 生效窗口仅对自动调度类型(cron/fix_rate/fix_delay/delay)有意义;其余类型强制 0(清空),
         // 避免从 cron 切到 api/run_at 时残留的窗口值被误存。
-        const isAuto = isAutoKind(raw.schedule_kind);
+        const isAuto = isAutoKind(kind);
         const rawHeaders = (raw.callback_header_list as Array<{ key?: string; value?: string }> | undefined) || [];
         const callbackHeaders: Record<string, string> = {};
         for (const item of rawHeaders) {
@@ -115,9 +136,9 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
             if (k) callbackHeaders[k] = item?.value ?? '';
         }
         const values: Record<string, unknown> = compactObject({
-            name: raw.name,
+            name: typeof raw.name === 'string' ? raw.name.trim() : raw.name,
             description: raw.description,
-            schedule_kind: raw.schedule_kind,
+            schedule_kind: kind,
             schedule_expr: expr,
             job_params: raw.job_params,
             tag: raw.tag,
@@ -135,14 +156,24 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
             enabled: raw.enabled,
         });
         if (editingJob) {
-            // 编辑态允许清空 callback_url / description / retry_jitter / callback_headers
+            // 编辑态允许清空可选字符串/调度表达式,以及把数值字段重置回 0
             values.description = raw.description ?? '';
+            values.job_params = raw.job_params ?? '';
+            values.tag = raw.tag ?? '';
+            values.schedule_expr = kind === 'api' ? '' : (expr ?? '');
             values.callback_url = raw.callback_url ?? '';
             values.retry_jitter = raw.retry_jitter ?? '';
             values.callback_headers = callbackHeaders;
+            values.timeout_sec = raw.timeout_sec ?? 0;
+            values.max_wait_seconds = raw.max_wait_seconds ?? 0;
+            values.retry_count = raw.retry_count ?? 0;
+            values.retry_interval_sec = raw.retry_interval_sec ?? 0;
+            values.retry_max_backoff_sec = raw.retry_max_backoff_sec ?? 0;
+            values.default_priority = raw.default_priority ?? 0;
         } else if (Object.keys(callbackHeaders).length > 0) {
             values.callback_headers = callbackHeaders;
         }
+        setSubmitting(true);
         try {
             if (editingJob) {
                 await api.jobs.update(props.appId, editingJob.id, values as JobUpdateValues);
@@ -155,6 +186,8 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
             refresh();
         } catch (error) {
             props.onError(error);
+        } finally {
+            setSubmitting(false);
         }
     };
 
@@ -296,7 +329,7 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
                     }}
                 />
             </SectionCard>
-            <JobModal open={modalOpen} editingJob={editingJob} form={form} onCancel={() => setModalOpen(false)} onOk={submit} />
+            <JobModal open={modalOpen} confirmLoading={submitting} editingJob={editingJob} form={form} onCancel={() => setModalOpen(false)} onOk={submit} />
             <JobDetailDrawer job={detailJob} onClose={() => setDetailJob(undefined)} />
             <ImportPowerJobModal
                 open={importOpen}

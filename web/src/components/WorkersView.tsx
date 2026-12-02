@@ -1,7 +1,7 @@
 import { CloudServerOutlined, DashboardOutlined, DatabaseOutlined, HddOutlined, ReloadOutlined } from '@ant-design/icons';
 import { Button, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { formatTime } from '../lib';
 import type { WorkerView } from '../types';
@@ -20,29 +20,35 @@ function avg(nums: number[]): number | null {
 export default function WorkersView(props: { appId?: number; onError: (error: unknown) => void }) {
   const [workers, setWorkers] = useState<WorkerView[]>([]);
   const [loading, setLoading] = useState(false);
+  const seqRef = useRef(0);
 
-  const load = async (silent = false) => {
-    if (!props.appId) return;
+  const load = async (silent = false, targetAppId = props.appId) => {
+    if (!targetAppId) return;
+    const seq = ++seqRef.current;
     if (!silent) setLoading(true);
     try {
-      const data = await api.workers.list(props.appId);
+      const data = await api.workers.list(targetAppId);
+      if (seq !== seqRef.current) return;
       setWorkers(data.list || []);
     } catch (error) {
-      props.onError(error);
+      if (!silent && seq === seqRef.current) props.onError(error);
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && seq === seqRef.current) setLoading(false);
     }
   };
 
-  // 自动刷新:5s 静默轮询(不闪 loading 表格抖动);标签页不可见时跳过,切回立即拉一次。
+  // 自动刷新:5s 静默轮询(不闪 loading 表格抖动,静默失败不弹 toast 刷屏);标签页不可见时跳过,切回立即拉一次。
   useEffect(() => {
+    seqRef.current += 1;
+    setWorkers([]);
     if (!props.appId) return;
-    void load(true);
+    const targetAppId = props.appId;
+    void load(true, targetAppId);
     const id = setInterval(() => {
-      if (!document.hidden) void load(true);
+      if (!document.hidden) void load(true, targetAppId);
     }, 5000);
     const onVis = () => {
-      if (!document.hidden) void load(true);
+      if (!document.hidden) void load(true, targetAppId);
     };
     document.addEventListener('visibilitychange', onVis);
     return () => {
@@ -52,10 +58,16 @@ export default function WorkersView(props: { appId?: number; onError: (error: un
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.appId]);
 
-  // 概览指标:只对上报了对应字段的节点求平均
-  const cpuPcts = workers.filter((w) => w.cpu_processors).map((w) => ((w.cpu_load ?? 0) / (w.cpu_processors as number)) * 100);
-  const memPcts = workers.filter((w) => w.jvm_memory_usage != null).map((w) => (w.jvm_memory_usage as number) * 100);
-  const diskPcts = workers.filter((w) => w.disk_usage != null).map((w) => (w.disk_usage as number) * 100);
+  // 概览指标:只对上报了有效非负字段的节点求平均(兼容 Windows worker cpuLoad=-1)
+  const cpuPcts = workers
+    .filter((w) => w.cpu_processors && w.cpu_load != null && w.cpu_load >= 0)
+    .map((w) => ((w.cpu_load as number) / (w.cpu_processors as number)) * 100);
+  const memPcts = workers
+    .filter((w) => w.jvm_memory_usage != null && w.jvm_memory_usage >= 0)
+    .map((w) => (w.jvm_memory_usage as number) * 100);
+  const diskPcts = workers
+    .filter((w) => w.disk_usage != null && w.disk_usage >= 0)
+    .map((w) => (w.disk_usage as number) * 100);
   const avgCpu = avg(cpuPcts);
   const avgMem = avg(memPcts);
   const avgDisk = avg(diskPcts);
@@ -94,7 +106,7 @@ export default function WorkersView(props: { appId?: number; onError: (error: un
         <StatCard
           label="平均 CPU"
           value={fmt(avgCpu)}
-          unit="%"
+          unit={avgCpu == null ? undefined : '%'}
           hint={maxHint(cpuPcts, avgCpu)}
           icon={<DashboardOutlined />}
           tint={avgCpu == null ? '#1677ff' : healthColor(avgCpu)}
@@ -103,7 +115,7 @@ export default function WorkersView(props: { appId?: number; onError: (error: un
         <StatCard
           label="平均内存"
           value={fmt(avgMem)}
-          unit="%"
+          unit={avgMem == null ? undefined : '%'}
           hint={maxHint(memPcts, avgMem)}
           icon={<DatabaseOutlined />}
           tint={avgMem == null ? '#722ed1' : healthColor(avgMem)}
@@ -112,7 +124,7 @@ export default function WorkersView(props: { appId?: number; onError: (error: un
         <StatCard
           label="平均磁盘"
           value={fmt(avgDisk)}
-          unit="%"
+          unit={avgDisk == null ? undefined : '%'}
           hint={maxHint(diskPcts, avgDisk)}
           icon={<HddOutlined />}
           tint={avgDisk == null ? '#13c2c2' : healthColor(avgDisk)}

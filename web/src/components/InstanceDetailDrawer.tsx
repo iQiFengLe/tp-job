@@ -41,7 +41,14 @@ export default function InstanceDetailDrawer(props: {
             <Progress
               percent={ins.progress ?? 0}
               size="small"
-              status={ins.status === 'failed' || ins.status === 'timeout' ? 'exception' : undefined}
+              status={
+                ins.status === 'failed' || ins.status === 'timeout'
+                  ? 'exception'
+                  : ins.status === 'success'
+                    ? 'success'
+                    : 'normal'
+              }
+              format={(p) => `${p ?? 0}%`}
             />
           </Descriptions.Item>
           <Descriptions.Item label="进度说明">

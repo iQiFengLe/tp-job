@@ -99,6 +99,6 @@ export const useCartoonTheme = () => {
                 },
             },
         }),
-        [],
+        [styles],
     );
 };

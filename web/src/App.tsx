@@ -24,15 +24,18 @@ export default function App() {
   // 自动登录由后端 debug.auto_login 开关控制(开发配置默认开,生产 release 配置关)——
   // 关闭时 /api/auth/auto-login 返 401,前端回退到手动登录页。前端不持有任何凭据。
   useEffect(() => {
+    let cancelled = false;
     const autoLogin = () =>
       api.auth
         .autoLogin()
         .then((resp) => {
+          if (cancelled) return;
           saveToken(resp.token);
           setToken(resp.token);
           setMe({ role: resp.role, username: resp.username, app_id: resp.app_id, app_name: resp.app_name });
         })
         .catch(() => {
+          if (cancelled) return;
           removeToken();
           setToken(null);
         });
@@ -42,12 +45,23 @@ export default function App() {
       setToken(tok);
       api.auth
         .me()
-        .then((m) => setMe(m))
-        .catch(() => autoLogin())
-        .finally(() => setBooting(false));
-      return;
+        .then((m) => {
+          if (!cancelled) setMe(m);
+        })
+        .catch(() => {
+          if (!cancelled) return autoLogin();
+        })
+        .finally(() => {
+          if (!cancelled) setBooting(false);
+        });
+    } else {
+      autoLogin().finally(() => {
+        if (!cancelled) setBooting(false);
+      });
     }
-    autoLogin().finally(() => setBooting(false));
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const onLoggedIn = (token: string, m: MeResp) => {
