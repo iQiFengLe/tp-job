@@ -33,6 +33,9 @@ type Deps struct {
 	// Reg worker 心跳注册表(读在线 worker 列表)。为 nil 时 listWorkers 返回空(单测场景)。
 	Reg *workerreg.Registry
 
+	// Executors 执行器管理器(供 /api/executors 元数据查询与 JobView 配置脱敏)。
+	Executors domain.ExecutorManager
+
 	// PowerJobClient 用于"从 PowerJob 同步任务"(admin 主动拉取外部 PowerJob server)。
 	// 为 nil 时 import-powerjob 端点返回 503(未装配,如单测)。
 	PowerJobClient *powerjob.Client
@@ -92,6 +95,10 @@ func Register(r *gin.RouterGroup, d Deps) {
 		sa = auth.SessionAuth(d.Auth)
 		adm = auth.RequireAdmin()
 		scope = auth.AppScope("appId")
+		// /executors 仅要求已登录(admin 与 app 角色均可读执行器元数据与配置模板)。
+		r.GET("/executors", sa, d.listExecutors)
+	} else {
+		r.GET("/executors", d.listExecutors)
 	}
 	for _, rt := range ownRoutes(d) {
 		var handlers []gin.HandlerFunc
@@ -240,7 +247,7 @@ func (d Deps) createJob(c *gin.Context) {
 		fail(c, badStatus(err), err.Error())
 		return
 	}
-	ok(c, JobToView(job))
+	ok(c, JobToViewWithExecutor(job, d.Executors))
 }
 
 func (d Deps) listJobs(c *gin.Context) {
@@ -252,7 +259,7 @@ func (d Deps) listJobs(c *gin.Context) {
 	}
 	views := make([]JobView, 0, len(jobs))
 	for i := range jobs {
-		views = append(views, JobToView(&jobs[i]))
+		views = append(views, JobToViewWithExecutor(&jobs[i], d.Executors))
 	}
 	ok(c, gin.H{"list": views, "total": total})
 }
@@ -263,7 +270,7 @@ func (d Deps) getJob(c *gin.Context) {
 		fail(c, notFoundStatus(err), err.Error())
 		return
 	}
-	ok(c, JobToView(job))
+	ok(c, JobToViewWithExecutor(job, d.Executors))
 }
 
 func (d Deps) updateJob(c *gin.Context) {
@@ -517,6 +524,21 @@ func (d Deps) setInstancePriority(c *gin.Context) {
 		return
 	}
 	ok(c, gin.H{"id": iid, "priority": req.Priority})
+}
+
+// ===== Executor =====
+
+// listExecutors GET /api/executors:返回已注册执行器元数据及默认 JSON5 配置模板。
+func (d Deps) listExecutors(c *gin.Context) {
+	if d.Executors == nil {
+		ok(c, []domain.ExecutorMeta{})
+		return
+	}
+	list := d.Executors.ListMeta()
+	if list == nil {
+		list = []domain.ExecutorMeta{}
+	}
+	ok(c, list)
 }
 
 // ===== Worker =====

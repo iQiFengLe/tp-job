@@ -40,7 +40,8 @@ type AppView struct {
 type CreateJobReq struct {
 	Name             string `json:"name" binding:"required"`
 	Description      string `json:"description"`
-	ExecuteType      string `json:"execute_type"`           // 留空默认 http
+	ExecuteType      string `json:"execute_type"`              // 留空默认 http
+	ExecutorConfig   string `json:"executor_config,omitempty"` // 执行器任务级 JSON5 配置
 	JobParams        string `json:"job_params"`
 	Tag              string `json:"tag"`
 	TimeoutSec       int    `json:"timeout_sec"`
@@ -64,6 +65,7 @@ type UpdateJobReq struct {
 	Name             *string               `json:"name"`
 	Description      *string               `json:"description"`
 	ExecuteType      *string               `json:"execute_type"`
+	ExecutorConfig   *string               `json:"executor_config"`
 	JobParams        *string               `json:"job_params"`
 	Tag              *string               `json:"tag"`
 	TimeoutSec       *int                  `json:"timeout_sec"`
@@ -96,8 +98,9 @@ type JobView struct {
 	Name    string `json:"name"`
 	Description string `json:"description,omitempty"`
 
-	ExecuteType string `json:"execute_type"`
-	JobParams   string `json:"job_params,omitempty"`
+	ExecuteType    string `json:"execute_type"`
+	ExecutorConfig string `json:"executor_config,omitempty"`
+	JobParams      string `json:"job_params,omitempty"`
 	Tag         string `json:"tag,omitempty"`
 	TimeoutSec  int    `json:"timeout_sec,omitempty"`
 
@@ -260,6 +263,16 @@ func JobToView(j *domain.Job) JobView {
 	}
 }
 
+// JobToViewWithExecutor 构造对外展示的 JobView，并通过 ExecutorManager 对 executor_config 统一脱敏。
+// mgr 为 nil 时不透出非空存储配置，防止密文或敏感明文泄露。
+func JobToViewWithExecutor(j *domain.Job, mgr domain.ExecutorManager) JobView {
+	v := JobToView(j)
+	if mgr != nil {
+		v.ExecutorConfig = mgr.SanitizeStoredConfig(j.ExecuteType, j.ExecutorConfig)
+	}
+	return v
+}
+
 func InstanceToView(ins *domain.Instance) InstanceView {
 	return InstanceView{
 		ID: ins.ID, JobID: ins.JobID, AppID: ins.AppID, Status: ins.Status,
@@ -308,6 +321,7 @@ func CreateJobReqToJob(appID int64, req CreateJobReq) (*domain.Job, error) {
 			CallbackHeaders:    map[string]string(req.CallbackHeaders),
 		}.JSON(),
 		DefaultPriority: req.DefaultPriority, CallbackURL: req.CallbackURL, Enabled: enabled,
+		ExecutorConfig: req.ExecutorConfig,
 	}, nil
 }
 
@@ -323,6 +337,9 @@ func UpdateJobReqToFields(req UpdateJobReq) map[string]any {
 	}
 	if req.ExecuteType != nil {
 		f["execute_type"] = *req.ExecuteType
+	}
+	if req.ExecutorConfig != nil {
+		f["executor_config"] = *req.ExecutorConfig
 	}
 	if req.JobParams != nil {
 		f["job_params"] = *req.JobParams

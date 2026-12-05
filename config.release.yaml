@@ -57,9 +57,14 @@ pprof:
   enabled: false
   listen: "127.0.0.1:6060"
 
+# 安全配置：用于 AES-256-GCM 加密存储 job.executor_config（如阿里云 FC 的 access_key_secret）。
+# 生产环境强烈建议通过环境变量 TP_JOB_SECRET_KEY 注入，避免密钥写入配置文件。
+security:
+  secret_key: ""
+
 # 调试便利开关:生产必须全部关闭(未配置=关闭,此处显式 false 表态)。
 debug:
   auto_login: false   # 生产关闭前端自动登录,任何人必须经登录页手输凭据
 
-# 环境变量(优先级高于本文件):TP_JOB_DB_DRIVER / TP_JOB_MYSQL_DSN / TP_JOB_POWERJOB_SERVER_ADDRESS
+# 环境变量(优先级高于本文件):TP_JOB_DB_DRIVER / TP_JOB_MYSQL_DSN / TP_JOB_POWERJOB_SERVER_ADDRESS / TP_JOB_SECRET_KEY
 # server.mode 不支持 env 覆盖。

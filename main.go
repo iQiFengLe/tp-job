@@ -22,13 +22,18 @@ import (
 	"tp-job/internal/auth"
 	"tp-job/internal/config"
 	"tp-job/internal/dispatch"
+	"tp-job/internal/domain"
 	"tp-job/internal/dservice"
+	"tp-job/internal/executor"
+	"tp-job/internal/executor/aliyunfc"
+	"tp-job/internal/executor/httpexec"
 	"tp-job/internal/instancelog"
 	"tp-job/internal/logger"
 	"tp-job/internal/protocol/own"
 	"tp-job/internal/protocol/powerjob"
 	"tp-job/internal/protocol/worker"
 	"tp-job/internal/repository"
+	"tp-job/internal/secretbox"
 	"tp-job/internal/workerreg"
 )
 
@@ -116,8 +121,22 @@ func main() {
 	reg := workerreg.New(time.Duration(cfg.Worker.TimeoutSeconds)*time.Second, log)
 	il := instancelog.New(cfg.Log.Dir, time.Duration(cfg.Log.InstanceRetentionDays)*24*time.Hour)
 	exec := dispatch.New(reg, 10*time.Second) // 派发 POST 超时(远小于实例执行超时)
+	// 执行器插件注册表 + 敏感配置加密盒
+	box := secretbox.New(cfg.Security.SecretKey)
+	if !box.Enabled() {
+		log.Warn("未配置 security.secret_key / TP_JOB_SECRET_KEY，任务执行器敏感配置将明文落盘（生产建议配置）")
+	}
+	execReg := executor.NewRegistry(box, log)
+	if err := execReg.Register(httpexec.New(exec)); err != nil {
+		fail(err)
+	}
+	if err := execReg.Register(aliyunfc.New()); err != nil {
+		fail(err)
+	}
 	cbBuilder := dispatch.NewCallbackBuilder(cfg.Scheduler.Callback.Enabled)
 	sch := dispatch.NewScheduler(st, exec, il, time.Duration(cfg.Scheduler.IntervalMs)*time.Millisecond, log, cbBuilder)
+	// 须在 RecoverStaleActive 之前注入执行器管理器，确保非心跳执行器（如 aliyun_fc）实例不受 worker.timeout_seconds 误杀。
+	sch.SetExecutors(execReg)
 	// reaper 启动宽限:避免服务重启时 workerreg 尚空、worker 未及重新心跳,被 reaper 误判失联而批量
 	// 失败转移"重启前在飞"的实例(导致重复执行)。默认 30s(cfg.Worker.WarmupSeconds)。
 	sch.SetReaperWarmup(time.Duration(cfg.Worker.WarmupSeconds) * time.Second)
@@ -154,7 +173,9 @@ func main() {
 
 	// 业务服务
 	jobSvc := dservice.NewJobService(st, sch)
+	jobSvc.SetExecutors(execReg)
 	insSvc := dservice.NewInstanceService(st, sch, il, cbBuilder)
+	insSvc.SetExecutors(execReg)
 
 	// 后台循环:定时调度 + 手动派发 + 失败转移 reaper + DB 重试 pump(sch.Start,纳入 sch.wg 跟踪)
 	// + worker 清理 + 会话清理 + 实例日志清理(纳入 bg 跟踪)。优雅关闭时 cancel ctx 后统一等待,
@@ -224,7 +245,7 @@ func main() {
 	handler := buildRouter(routerDeps{
 		ctx: ctx, cfg: cfg, st: st,
 		appSvc: appSvc, adminUserSvc: adminUserSvc, jobSvc: jobSvc, insSvc: insSvc,
-		reg: reg, il: il, authStore: authStore, loginSvc: loginSvc,
+		reg: reg, il: il, executors: execReg, authStore: authStore, loginSvc: loginSvc,
 		pjClient: pjClient,
 		webFS:    webFS,
 	})
@@ -333,6 +354,7 @@ type routerDeps struct {
 	insSvc       *dservice.InstanceService
 	reg          *workerreg.Registry
 	il           *instancelog.Logger
+	executors    domain.ExecutorManager
 	authStore    *auth.Store
 	loginSvc     *auth.LoginService
 	pjClient     *powerjob.Client // PowerJob 同步客户端(/apps/:appId/jobs/import-powerjob)
@@ -370,7 +392,7 @@ func buildRouter(d routerDeps) *gin.Engine {
 	own.RegisterAuth(api, own.Deps{Auth: d.authStore, AdminUsers: d.adminUserSvc})
 	own.Register(api, own.Deps{
 		Apps: d.appSvc, Jobs: d.jobSvc, Instances: d.insSvc,
-		Store: d.st, Auth: d.authStore, Reg: d.reg, AdminUsers: d.adminUserSvc,
+		Store: d.st, Auth: d.authStore, Reg: d.reg, Executors: d.executors, AdminUsers: d.adminUserSvc,
 		PowerJobClient: d.pjClient,
 	})
 	// /account/*:当前管理员自查/改用户名/改密码(仅管理员,挂 SessionAuth + RequireAdmin)。

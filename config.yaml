@@ -65,6 +65,11 @@ pprof:
   enabled: false              # 默认关;诊断时改 true
   listen: "127.0.0.1:6060"    # 抓栈地址;本机留 127.0.0.1,远程抓栈改 0.0.0.0:6060(⚠ 仅可信网络)
 
+# 安全配置：用于加密存储任务执行器敏感配置（如阿里云 FC 的 access_key_secret）。
+# 未配置时明文落盘（适合本地开发），生产环境强烈建议通过环境变量 TP_JOB_SECRET_KEY 注入高熵密钥。
+security:
+  secret_key: ""
+
 # 调试便利开关(仅本地/开发;生产 release 配置须全部关闭)。未配置=安全默认(关闭)。
 debug:
   auto_login: true   # 前端无 token 时匿名用默认账户 admin/admin123 自动登录(免开发手输)。生产必须 false
@@ -73,5 +78,6 @@ debug:
 #   TP_JOB_DB_DRIVER               → database.driver (sqlite|mysql)
 #   TP_JOB_MYSQL_DSN               → database.mysql.dsn
 #   TP_JOB_POWERJOB_SERVER_ADDRESS → powerjob.server_address
+#   TP_JOB_SECRET_KEY              → security.secret_key（用于 AES-256-GCM 加密 job.executor_config）
 # 注:server.mode 不支持 env 覆盖(防降级绕过 release 限流强制),仅由本文件决定;部署需 release 用 config.release.yaml。
 #     管理员账户已迁入数据库(admin_user 表),不再支持环境变量注入;默认 admin/admin123,Web 可改。
