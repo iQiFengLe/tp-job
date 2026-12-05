@@ -513,7 +513,7 @@ curl -XPOST http://127.0.0.1:8080/worker/instances/1/status \
 | `POST /openApi/runJob` | RunJobRequest | form `appId`,`jobId`,`instanceParams`?,`delay`?,`callbackHeaders`? | instanceID(int64) |
 | `POST /openApi/runJob2` | RunJobRequest | JSON `RunJobReq`(含可选 `callbackHeaders`) | instanceID(PowerResultDTO) |
 
-**`SaveJobReq` 字段**(对齐 powerjob-common,全指针):`id`、`jobName`、`jobDescription`、`appId`、`jobParams`、`timeExpressionType`(数字码 1/2/3/4/5 或枚举名 `API`/`CRON`/`FIXED_RATE`/`FIXED_DELAY`/`WORKFLOW`)、`timeExpression`、`startTime`/`endTime`(ms)、`concurrency`、`instanceTimeLimit`(ms→秒存 timeout_sec)、`instanceRetryNum`、`enable`、`tag`、`callbackUrl`、`callbackHeaders`(`*map[string]string`,`{}` 清空)。创建时给 `timeExpression` 必须同时给 `timeExpressionType`,否则 fail(防 cron 被静默忽略)。
+**`SaveJobReq` 字段**(对齐 powerjob-common,全指针):`id`、`jobName`、`jobDescription`、`appId`、`jobParams`、`timeExpressionType`(数字码 1/2/3/4/5 或枚举名 `API`/`CRON`/`FIXED_RATE`/`FIXED_DELAY`/`WORKFLOW`)、`timeExpression`、`startTime`/`endTime`(ms)、`concurrency`、`maxWaitSeconds`(queued 排队等待超时秒数,0=不限)、`instanceTimeLimit`(ms→秒存 timeout_sec)、`instanceRetryNum`、`retryIntervalSec`(重试间隔秒数)、`retryJitter`(抖动区间 `"min:max"`)、`retryMaxBackoffSec`(退避上限秒数,0=默认 30min)、`defaultPriority`(实例默认优先级)、`enable`、`tag`、`callbackUrl`、`callbackHeaders`(`*map[string]string`,`{}` 清空)、`executorType`(执行器类型,默认 `"http"`,支持 `"http"`/`"aliyun_fc"`)、`executorConfig`(执行器 JSON5 配置文本;新建或跨类型切换禁止传 `"******"` 或空密钥,同执行器更新时敏感字段传 `"******"` 或留空自动继承原密钥)。创建时给 `timeExpression` 必须同时给 `timeExpressionType`,否则 fail(防 cron 被静默忽略)。
 
 **`JobInfoQuery` 字段**(JSON,全指针):`idEq`、`jobNameEq`、`jobNameLike`(LIKE %x%)、`tagEq`。
 
@@ -524,10 +524,10 @@ curl -XPOST http://127.0.0.1:8080/worker/instances/1/status \
 **与 PowerJob 原版(`powerjob-common`)的字段差异**(对照 `E:\projects\powerjob-ref`):
 
 - **`runJob` 延迟参数**:原版字段名 `delay`(`OpenAPIController.runJob(... Long delay)` / `RunJobRequest.delay`,毫秒);tp-job **优先读 `delayMS`,为空回退 `delay`**(均毫秒),既兼容原版客户端,也兼容早期发 `delayMS` 的调用。
-- **`copyJob` 越权校验**:原版 `copyJob(Long jobId)` 仅收 `jobId`;tp-job 额外要求 `appId`(走 `jobBelongToApp` 越权防护,缺 `appId` 返回 `appId / jobId 非法`)——仅发 `jobId` 的原版客户端需补 `appId`。
-- `SaveJobReq` / `JobInfoQuery` / `InstancePageQuery` 均为原版请求类的**常用子集**(tp-job 无 processor/workflow 模型,`processorInfo`/`executeType`/`lifeCycle`/`outerKey`/时间范围等字段省略);`JobInfoDTO`/`InstanceInfoDTO` 同理,未实现字段(`minCpuCores`/`designatedWorkers`/`wfInstanceId`/`type` 等)不输出。
+- **`copyJob` 越权校验与加密配置**:原版 `copyJob(Long jobId)` 仅收 `jobId`;tp-job 额外要求 `appId`(走 `jobBelongToApp` 越权防护,缺 `appId` 返回 `appId / jobId 非法`)——仅发 `jobId` 的原版客户端需补 `appId`;复制带加密 `executorConfig` 的任务时服务端自动解密并以新 nonce 重新加密落盘。
+- `SaveJobReq` / `JobInfoQuery` / `InstancePageQuery` 均为原版请求类的**常用子集**(tp-job 无 workflow 模型,`processorInfo`/`lifeCycle`/`outerKey`/时间范围等字段省略,同时扩展 `executorType`/`executorConfig`、`maxWaitSeconds`/`retryIntervalSec`/`retryJitter`/`retryMaxBackoffSec`/`defaultPriority` 供直连业务端配置);`JobInfoDTO`/`InstanceInfoDTO` 同理,未实现字段(`minCpuCores`/`designatedWorkers`/`wfInstanceId`/`type` 等)不输出。
 
-**`JobInfoDTO`** 关键字段(对齐 `tech.powerjob.common.response.JobInfoDTO`):`id`、`jobName`、`jobDescription`、`appId`、`jobParams`、`timeExpressionType`(1 API/2 CRON/3 FIX_RATE/4 FIX_DELAY)、`timeExpression`、`executeType`(固定 1=STANDALONE)、`processorType`(占位 1=JAVA)、`processorInfo`、`maxInstanceNum`、`concurrency`、`instanceTimeLimit`(ms)、`instanceRetryNum`、`status`(1 正常/2 停止)、`nextTriggerTime`(ms)、`startTime`/`endTime`(ms)、`tag`、`gmtCreate`/`gmtModified`(ms)。
+**`JobInfoDTO`** 关键字段(对齐 `tech.powerjob.common.response.JobInfoDTO` 并扩展 tp-job 执行器与调度配置):`id`、`jobName`、`jobDescription`、`appId`、`jobParams`、`timeExpressionType`(1 API/2 CRON/3 FIX_RATE/4 FIX_DELAY)、`timeExpression`、`executeType`(固定 1=STANDALONE,兼容 PowerJob)、`processorType`(占位 1=JAVA)、`processorInfo`、`executorType`(`http`/`aliyun_fc`)、`executorConfig`(脱敏后的 JSON5 配置,`access_key_secret` 统一为 `"******"`,未装配执行器管理器时不输出)、`maxInstanceNum`、`concurrency`、`maxWaitSeconds`、`instanceTimeLimit`(ms)、`instanceRetryNum`、`retryIntervalSec`、`retryJitter`、`retryMaxBackoffSec`、`defaultPriority`、`status`(1 正常/2 停止)、`nextTriggerTime`(ms)、`startTime`/`endTime`(ms)、`tag`、`callbackUrl`、`callbackHeaders`、`gmtCreate`/`gmtModified`(ms)。`exportJob` 同步输出上述非空/非零扩展字段(其中 `executorConfig` 同样为脱敏版本)。
 
 ### Instance 区
 

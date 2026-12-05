@@ -49,6 +49,13 @@ func (m *mockExecutorManager) UsesHeartbeatRegistry(executeType string) bool {
 	return executeType == "http"
 }
 
+func (m *mockExecutorManager) OpenConfig(stored string) (string, error) {
+	if stored == "" {
+		return "", nil
+	}
+	return m.box.Open(stored)
+}
+
 func (m *mockExecutorManager) PrepareConfig(executeType, oldStored, newRaw string, sameType bool) (string, error) {
 	if executeType == "" {
 		executeType = "http"

@@ -412,7 +412,7 @@ func buildRouter(d routerDeps) *gin.Engine {
 	// /openApi:PowerJob OpenAPI 兼容(App/Job/Instance 区,对齐 OpenAPIController),无鉴权
 	// (对齐 PowerJob OpenAPI 默认信任 + 网络隔离)。让原对接 PowerJob 的业务客户端零改动接入。
 	powerjob.RegisterOpenApi(r.Group("/openApi"), powerjob.OpenApiDeps{
-		Jobs: d.jobSvc, Instances: d.insSvc, Apps: d.appSvc, Store: d.st,
+		Jobs: d.jobSvc, Instances: d.insSvc, Apps: d.appSvc, Store: d.st, Executors: d.executors,
 	})
 
 	mountWeb(r, d.webFS)

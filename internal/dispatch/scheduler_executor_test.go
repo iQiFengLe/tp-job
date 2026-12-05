@@ -64,6 +64,10 @@ func (m *fakeExecutorManager) UsesHeartbeatRegistry(executeType string) bool {
 	return v
 }
 
+func (m *fakeExecutorManager) OpenConfig(stored string) (string, error) {
+	return stored, nil
+}
+
 func (m *fakeExecutorManager) PrepareConfig(executeType, oldStored, newRaw string, sameType bool) (string, error) {
 	return newRaw, nil
 }

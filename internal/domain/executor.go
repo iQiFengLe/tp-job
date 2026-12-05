@@ -82,6 +82,7 @@ type ExecutorManager interface {
 	Has(executeType string) bool
 	ListMeta() []ExecutorMeta
 	UsesHeartbeatRegistry(executeType string) bool
+	OpenConfig(stored string) (string, error)
 	PrepareConfig(executeType, oldStored, newRaw string, sameType bool) (sealed string, err error)
 	SanitizeStoredConfig(executeType, stored string) string
 	PickTarget(job *Job, ins *Instance) (targetAddr, protocol string, ok bool)

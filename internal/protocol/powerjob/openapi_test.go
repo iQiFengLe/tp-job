@@ -13,7 +13,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"tp-job/internal/dispatch"
 	"tp-job/internal/domain"
+	"tp-job/internal/executor"
+	"tp-job/internal/executor/aliyunfc"
+	"tp-job/internal/executor/httpexec"
+	"tp-job/internal/secretbox"
+	"tp-job/internal/workerreg"
 )
 
 // TestPriorityFromInstanceParams 锁定 instanceParams 内 JSON priority 的解析与容错。
@@ -465,5 +471,267 @@ func TestOpenApiQueryInstanceRootEdgeCases(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &resp)
 	if !resp.Success || resp.Data.TotalItems != 0 || len(resp.Data.Data) != 0 {
 		t.Fatalf("latestOnly=true 且 jobIdEq 不匹配应返空, got %+v", resp)
+	}
+}
+
+func TestOpenApiSaveFetchExportCopyExecutorAndExtendedConfigs(t *testing.T) {
+	d, st := newOpenApiDeps(t)
+	_ = st.App.Create(&domain.App{ID: 1, AppName: "a"})
+
+	reg := workerreg.New(time.Minute, nil)
+	execReg := executor.NewRegistry(secretbox.New("test-secret-key"), discardLog())
+	if err := execReg.Register(httpexec.New(dispatch.New(reg, time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	if err := execReg.Register(aliyunfc.New()); err != nil {
+		t.Fatal(err)
+	}
+	d.Jobs.SetExecutors(execReg)
+	d.Executors = execReg
+
+	g := gin.New()
+	RegisterOpenApi(g.Group("/openApi"), d)
+	postJSON := func(path string, body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest("POST", path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		return w
+	}
+	postForm := func(path string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", path, strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		return w
+	}
+
+	fcConfigJSON5 := `{
+  // 业务注释必须保留
+  "trigger_url": "https://fc-demo.cn-hangzhou-vpc.fcapp.run/worker/runJob",
+  "auth_type": "function",
+  "account_id": "1234567890123456",
+  "region": "cn-hangzhou",
+  "function_name": "demo-worker",
+  "access_key_id": "LTAI5tDemoKey",
+  "access_key_secret": "real-top-secret-xyz",
+  "poll_interval_sec": 30,
+}`
+
+	// 1. 创建 aliyun_fc 任务 + 5 项扩展配置
+	w := postJSON("/openApi/saveJob", map[string]any{
+		"appId":              1,
+		"jobName":            "fc-job",
+		"executorType":       "aliyun_fc",
+		"executorConfig":     fcConfigJSON5,
+		"maxWaitSeconds":     120,
+		"retryIntervalSec":   15,
+		"retryJitter":        "0.5:1",
+		"retryMaxBackoffSec": 600,
+		"defaultPriority":    8,
+		"enable":             true,
+	})
+	var createResp ResultDTO
+	_ = json.Unmarshal(w.Body.Bytes(), &createResp)
+	if !createResp.Success {
+		t.Fatalf("saveJob 创建 aliyun_fc 任务应成功: %+v", createResp)
+	}
+	jobID := int64(createResp.Data.(float64))
+
+	// 验证 DB 密文存储
+	dbJob, err := st.Job.Get(1, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(dbJob.ExecutorConfig, "enc:v1:") || strings.Contains(dbJob.ExecutorConfig, "real-top-secret-xyz") {
+		t.Fatalf("DB executor_config 应加密存储且不含明文密钥, got %q", dbJob.ExecutorConfig)
+	}
+
+	// 2. fetchJob / fetchAllJob / queryJob / exportJob 均回显脱敏配置、executorType 与 5 项扩展配置
+	checkDTO := func(name string, dto JobInfoDTO) {
+		t.Helper()
+		if dto.ExecuteType != 1 || dto.ExecutorType != "aliyun_fc" {
+			t.Fatalf("%s ExecuteType/ExecutorType 不符: %+v", name, dto)
+		}
+		if !strings.Contains(dto.ExecutorConfig, `"access_key_secret": "******"`) ||
+			!strings.Contains(dto.ExecutorConfig, "// 业务注释必须保留") ||
+			strings.Contains(dto.ExecutorConfig, "real-top-secret-xyz") ||
+			strings.Contains(dto.ExecutorConfig, "enc:v1:") {
+			t.Fatalf("%s executorConfig 脱敏或注释保留不符: %q", name, dto.ExecutorConfig)
+		}
+		if dto.MaxWaitSeconds != 120 || dto.RetryIntervalSec != 15 || dto.RetryJitter != "0.5:1" ||
+			dto.RetryMaxBackoffSec != 600 || dto.DefaultPriority != 8 {
+			t.Fatalf("%s 扩展配置回显不符: %+v", name, dto)
+		}
+	}
+
+	w = postForm("/openApi/fetchJob", url.Values{"appId": {"1"}, "jobId": {strconv.FormatInt(jobID, 10)}})
+	var fetchResp struct {
+		Success bool       `json:"success"`
+		Data    JobInfoDTO `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &fetchResp)
+	if !fetchResp.Success {
+		t.Fatalf("fetchJob 失败: %+v", fetchResp)
+	}
+	checkDTO("fetchJob", fetchResp.Data)
+
+	w = postForm("/openApi/fetchAllJob", url.Values{"appId": {"1"}})
+	var listResp struct {
+		Success bool         `json:"success"`
+		Data    []JobInfoDTO `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &listResp)
+	if !listResp.Success || len(listResp.Data) != 1 {
+		t.Fatalf("fetchAllJob 失败: %+v", listResp)
+	}
+	checkDTO("fetchAllJob", listResp.Data[0])
+
+	w = postJSON("/openApi/queryJob", map[string]any{"appId": 1, "jobNameEq": "fc-job"})
+	_ = json.Unmarshal(w.Body.Bytes(), &listResp)
+	if !listResp.Success || len(listResp.Data) != 1 {
+		t.Fatalf("queryJob 失败: %+v", listResp)
+	}
+	checkDTO("queryJob", listResp.Data[0])
+
+	w = postForm("/openApi/exportJob", url.Values{"appId": {"1"}, "jobId": {strconv.FormatInt(jobID, 10)}})
+	var expResp struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &expResp)
+	if !expResp.Success || expResp.Data["executeType"] != "STANDALONE" || expResp.Data["executorType"] != "aliyun_fc" ||
+		int(expResp.Data["maxWaitSeconds"].(float64)) != 120 || int(expResp.Data["retryIntervalSec"].(float64)) != 15 ||
+		expResp.Data["retryJitter"] != "0.5:1" || int(expResp.Data["retryMaxBackoffSec"].(float64)) != 600 ||
+		int(expResp.Data["defaultPriority"].(float64)) != 8 {
+		t.Fatalf("exportJob 字段不符: %+v", expResp)
+	}
+	expCfg, _ := expResp.Data["executorConfig"].(string)
+	if !strings.Contains(expCfg, `"******"`) || strings.Contains(expCfg, "real-top-secret-xyz") || strings.Contains(expCfg, "enc:v1:") {
+		t.Fatalf("exportJob executorConfig 脱敏不符: %q", expCfg)
+	}
+
+	// 3. 局部更新不传 executorConfig → 原配置与密钥完整保留
+	w = postJSON("/openApi/saveJob", map[string]any{
+		"id":              jobID,
+		"appId":           1,
+		"jobDescription":  "updated-desc",
+		"defaultPriority": 12,
+	})
+	var updResp ResultDTO
+	_ = json.Unmarshal(w.Body.Bytes(), &updResp)
+	if !updResp.Success {
+		t.Fatalf("局部更新失败: %+v", updResp)
+	}
+	afterPartial, _ := st.Job.Get(1, jobID)
+	plainAfterPartial, err := execReg.OpenConfig(afterPartial.ExecutorConfig)
+	if err != nil || !strings.Contains(plainAfterPartial, "real-top-secret-xyz") || afterPartial.DefaultPriority != 12 {
+		t.Fatalf("局部更新应保留原加密密钥并更新 defaultPriority, err=%v plain=%q priority=%d", err, plainAfterPartial, afterPartial.DefaultPriority)
+	}
+
+	// 同类型更新传 ****** 继承原密钥并更新其他 FC 字段
+	updatedFC := strings.ReplaceAll(fcConfigJSON5, "real-top-secret-xyz", "******")
+	updatedFC = strings.ReplaceAll(updatedFC, "demo-worker", "demo-worker-v2")
+	w = postJSON("/openApi/saveJob", map[string]any{
+		"id":             jobID,
+		"appId":          1,
+		"executorType":   "aliyun_fc",
+		"executorConfig": updatedFC,
+	})
+	_ = json.Unmarshal(w.Body.Bytes(), &updResp)
+	if !updResp.Success {
+		t.Fatalf("同类型更新传 ****** 应成功继承原密钥: %+v", updResp)
+	}
+	afterSameType, _ := st.Job.Get(1, jobID)
+	plainAfterSameType, err := execReg.OpenConfig(afterSameType.ExecutorConfig)
+	if err != nil || !strings.Contains(plainAfterSameType, "real-top-secret-xyz") || !strings.Contains(plainAfterSameType, "demo-worker-v2") {
+		t.Fatalf("同类型更新未正确继承密钥或更新字段: err=%v plain=%q", err, plainAfterSameType)
+	}
+
+	// 4. 新建传 ******/空密钥、未知 executorType、http->aliyun_fc 缺配置 均应失败；aliyun_fc->http 应成功并清空配置
+	for _, badBody := range []map[string]any{
+		{"appId": 1, "jobName": "bad-mask", "executorType": "aliyun_fc", "executorConfig": strings.ReplaceAll(fcConfigJSON5, "real-top-secret-xyz", "******")},
+		{"appId": 1, "jobName": "bad-empty-secret", "executorType": "aliyun_fc", "executorConfig": strings.ReplaceAll(fcConfigJSON5, "real-top-secret-xyz", "")},
+		{"appId": 1, "jobName": "bad-type", "executorType": "unknown_exec"},
+	} {
+		w = postJSON("/openApi/saveJob", badBody)
+		_ = json.Unmarshal(w.Body.Bytes(), &createResp)
+		if createResp.Success {
+			t.Fatalf("非法请求应 fail: %+v", badBody)
+		}
+	}
+
+	// 创建 http 任务再尝试切到 aliyun_fc（不传配置）应失败
+	w = postJSON("/openApi/saveJob", map[string]any{"appId": 1, "jobName": "http-job"})
+	_ = json.Unmarshal(w.Body.Bytes(), &createResp)
+	if !createResp.Success {
+		t.Fatalf("创建默认 http 任务失败: %+v", createResp)
+	}
+	httpJobID := int64(createResp.Data.(float64))
+	w = postJSON("/openApi/saveJob", map[string]any{"id": httpJobID, "appId": 1, "executorType": "aliyun_fc"})
+	_ = json.Unmarshal(w.Body.Bytes(), &updResp)
+	if updResp.Success {
+		t.Fatal("http -> aliyun_fc 未传有效 executorConfig 应 fail")
+	}
+
+	// 5. copyJob 复制加密 aliyun_fc 任务：拥有独立密文且解密后还原原密钥
+	w = postForm("/openApi/copyJob", url.Values{"appId": {"1"}, "jobId": {strconv.FormatInt(jobID, 10)}})
+	var copyResp ResultDTO
+	_ = json.Unmarshal(w.Body.Bytes(), &copyResp)
+	if !copyResp.Success {
+		t.Fatalf("copyJob 复制加密 aliyun_fc 任务失败: %+v", copyResp)
+	}
+	copiedID := int64(copyResp.Data.(float64))
+	copiedJob, _ := st.Job.Get(1, copiedID)
+	if copiedJob.ExecutorConfig == afterSameType.ExecutorConfig {
+		t.Fatal("复制出的任务应使用新 nonce 重新加密，密文不应完全相同")
+	}
+	plainCopied, err := execReg.OpenConfig(copiedJob.ExecutorConfig)
+	if err != nil || !strings.Contains(plainCopied, "real-top-secret-xyz") {
+		t.Fatalf("复制出的任务解密后应保留原密钥, err=%v plain=%q", err, plainCopied)
+	}
+
+	// aliyun_fc -> http 切换应成功并清空 executor_config
+	w = postJSON("/openApi/saveJob", map[string]any{"id": copiedID, "appId": 1, "executorType": "http", "executorConfig": ""})
+	_ = json.Unmarshal(w.Body.Bytes(), &updResp)
+	if !updResp.Success {
+		t.Fatalf("aliyun_fc -> http 切换失败: %+v", updResp)
+	}
+	switchedJob, _ := st.Job.Get(1, copiedID)
+	if switchedJob.ExecuteType != "http" || switchedJob.ExecutorConfig != "" {
+		t.Fatalf("切换到 http 后应清空 executor_config, got type=%q cfg=%q", switchedJob.ExecuteType, switchedJob.ExecutorConfig)
+	}
+
+	// 6. OpenApiDeps.Executors == nil 时 fetchJob/exportJob 不泄露原始/密文 executorConfig
+	dNoExec := d
+	dNoExec.Executors = nil
+	gNoExec := gin.New()
+	RegisterOpenApi(gNoExec.Group("/openApi"), dNoExec)
+
+	req := httptest.NewRequest("POST", "/openApi/fetchJob", strings.NewReader(url.Values{"appId": {"1"}, "jobId": {strconv.FormatInt(jobID, 10)}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	wNoExec := httptest.NewRecorder()
+	gNoExec.ServeHTTP(wNoExec, req)
+	var fetchRespNoExec struct {
+		Success bool       `json:"success"`
+		Data    JobInfoDTO `json:"data"`
+	}
+	_ = json.Unmarshal(wNoExec.Body.Bytes(), &fetchRespNoExec)
+	if !fetchRespNoExec.Success || fetchRespNoExec.Data.ExecutorConfig != "" {
+		t.Fatalf("Executors=nil 时 fetchJob 不应泄露 executorConfig, got %q", fetchRespNoExec.Data.ExecutorConfig)
+	}
+
+	reqExp := httptest.NewRequest("POST", "/openApi/exportJob", strings.NewReader(url.Values{"appId": {"1"}, "jobId": {strconv.FormatInt(jobID, 10)}}.Encode()))
+	reqExp.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	wExpNoExec := httptest.NewRecorder()
+	gNoExec.ServeHTTP(wExpNoExec, reqExp)
+	var expRespNoExec struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	_ = json.Unmarshal(wExpNoExec.Body.Bytes(), &expRespNoExec)
+	if !expRespNoExec.Success || expRespNoExec.Data["executorConfig"] != nil {
+		t.Fatalf("Executors=nil 时 exportJob 不应泄露 executorConfig, got %v", expRespNoExec.Data["executorConfig"])
 	}
 }

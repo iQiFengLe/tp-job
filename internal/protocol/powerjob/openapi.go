@@ -32,6 +32,7 @@ type OpenApiDeps struct {
 	Instances *dservice.InstanceService
 	Apps      *dservice.AppService
 	Store     *repository.Store
+	Executors domain.ExecutorManager
 }
 
 // RegisterOpenApi 挂载 /openApi/*(路径对齐 PowerJob OpenAPIConstant.WEB_PATH="/openApi")。
@@ -84,13 +85,20 @@ type JobInfoDTO struct {
 	JobParams          string `json:"jobParams,omitempty"`
 	TimeExpressionType int    `json:"timeExpressionType,omitempty"` // 1 API/2 CRON/3 FIX_RATE/4 FIX_DELAY
 	TimeExpression     string `json:"timeExpression,omitempty"`
-	ExecuteType        int    `json:"executeType,omitempty"`   // tp-job 固定 http→1 STANDALONE
+	ExecuteType        int    `json:"executeType,omitempty"`   // tp-job PowerJob 兼容字段，固定 1 STANDALONE
 	ProcessorType      int    `json:"processorType,omitempty"` // 占位 1(JAVA)
 	ProcessorInfo      string `json:"processorInfo,omitempty"`
+	ExecutorType       string `json:"executorType,omitempty"`   // tp-job 执行器类型("http" / "aliyun_fc")
+	ExecutorConfig     string `json:"executorConfig,omitempty"` // 脱敏后的执行器 JSON5 配置(未装配 Executors 时不输出)
 	MaxInstanceNum     int    `json:"maxInstanceNum,omitempty"`
 	Concurrency        int    `json:"concurrency,omitempty"`
+	MaxWaitSeconds     int    `json:"maxWaitSeconds,omitempty"`
 	InstanceTimeLimit  int64  `json:"instanceTimeLimit,omitempty"` // ms
 	InstanceRetryNum   int    `json:"instanceRetryNum,omitempty"`
+	RetryIntervalSec   int    `json:"retryIntervalSec,omitempty"`
+	RetryJitter        string `json:"retryJitter,omitempty"`
+	RetryMaxBackoffSec int    `json:"retryMaxBackoffSec,omitempty"`
+	DefaultPriority    int    `json:"defaultPriority,omitempty"`
 	Status             int    `json:"status,omitempty"`          // 1 正常 / 2 停止
 	NextTriggerTime    int64  `json:"nextTriggerTime,omitempty"` // ms
 	StartTime          int64  `json:"startTime,omitempty"`       // ms 生效起始
@@ -189,6 +197,13 @@ type SaveJobReq struct {
 	Tag                *string               `json:"tag,omitempty"`
 	CallbackURL        *string               `json:"callbackUrl,omitempty"`
 	CallbackHeaders    *domain.StrictHeaders `json:"callbackHeaders,omitempty"`
+	ExecutorType       *string               `json:"executorType,omitempty"`
+	ExecutorConfig     *string               `json:"executorConfig,omitempty"`
+	MaxWaitSeconds     *int                  `json:"maxWaitSeconds,omitempty"`
+	RetryIntervalSec   *int                  `json:"retryIntervalSec,omitempty"`
+	RetryJitter        *string               `json:"retryJitter,omitempty"`
+	RetryMaxBackoffSec *int                  `json:"retryMaxBackoffSec,omitempty"`
+	DefaultPriority    *int                  `json:"defaultPriority,omitempty"`
 }
 
 // RunJobReq 对齐 RunJobRequest(runJob2 body,扩展 callbackHeaders)。
@@ -276,9 +291,23 @@ func msToTimePtr(v *int64) *time.Time {
 }
 
 func jobToDTO(j *domain.Job) JobInfoDTO {
+	return jobToDTOWithExecutor(j, nil)
+}
+
+// jobToDTOWithExecutor 构造对外展示的 JobInfoDTO，并通过 ExecutorManager 对 executorConfig 统一脱敏。
+// mgr 为 nil 时不透出非空存储配置，防止密文或敏感明文泄露。
+func jobToDTOWithExecutor(j *domain.Job, mgr domain.ExecutorManager) JobInfoDTO {
 	status := 2
 	if j.Enabled {
 		status = 1
+	}
+	execType := j.ExecuteType
+	if execType == "" {
+		execType = "http"
+	}
+	var execConfig string
+	if mgr != nil {
+		execConfig = mgr.SanitizeStoredConfig(execType, j.ExecutorConfig)
 	}
 	opts := j.ParseOptions()
 	return JobInfoDTO{
@@ -286,19 +315,26 @@ func jobToDTO(j *domain.Job) JobInfoDTO {
 		TimeExpressionType: scheduleKindToWire(j.ScheduleKind),
 		TimeExpression:     j.ScheduleExpr,
 		ExecuteType:        1, ProcessorType: 1,
-		MaxInstanceNum:    j.MaxConcurrency,
-		Concurrency:       j.MaxConcurrency,
-		InstanceTimeLimit: int64(j.TimeoutSec) * 1000,
-		InstanceRetryNum:  j.RetryCount,
-		Status:            status,
-		NextTriggerTime:   ms(j.NextRunTime),
-		StartTime:         ms(j.StartTime),
-		EndTime:           ms(j.EndTime),
-		Tag:               j.Tag,
-		CallbackURL:       j.CallbackURL,
-		CallbackHeaders:   opts.CallbackHeaders,
-		GmtCreate:         j.CreatedAt.UnixMilli(),
-		GmtModified:       j.UpdatedAt.UnixMilli(),
+		ExecutorType:       execType,
+		ExecutorConfig:     execConfig,
+		MaxInstanceNum:     j.MaxConcurrency,
+		Concurrency:        j.MaxConcurrency,
+		MaxWaitSeconds:     j.MaxWaitSeconds,
+		InstanceTimeLimit:  int64(j.TimeoutSec) * 1000,
+		InstanceRetryNum:   j.RetryCount,
+		RetryIntervalSec:   j.RetryIntervalSec,
+		RetryJitter:        opts.RetryJitter,
+		RetryMaxBackoffSec: opts.RetryMaxBackoffSec,
+		DefaultPriority:    j.DefaultPriority,
+		Status:             status,
+		NextTriggerTime:    ms(j.NextRunTime),
+		StartTime:          ms(j.StartTime),
+		EndTime:            ms(j.EndTime),
+		Tag:                j.Tag,
+		CallbackURL:        j.CallbackURL,
+		CallbackHeaders:    opts.CallbackHeaders,
+		GmtCreate:          j.CreatedAt.UnixMilli(),
+		GmtModified:        j.UpdatedAt.UnixMilli(),
 	}
 }
 
@@ -405,7 +441,7 @@ func (d OpenApiDeps) fetchJob(c *gin.Context) {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
 		return
 	}
-	c.JSON(http.StatusOK, ResultOK(jobToDTO(job)))
+	c.JSON(http.StatusOK, ResultOK(jobToDTOWithExecutor(job, d.Executors)))
 }
 
 func (d OpenApiDeps) fetchAllJob(c *gin.Context) {
@@ -421,7 +457,7 @@ func (d OpenApiDeps) fetchAllJob(c *gin.Context) {
 	}
 	out := make([]JobInfoDTO, 0, len(jobs))
 	for i := range jobs {
-		out = append(out, jobToDTO(&jobs[i]))
+		out = append(out, jobToDTOWithExecutor(&jobs[i], d.Executors))
 	}
 	c.JSON(http.StatusOK, ResultOK(out))
 }
@@ -455,7 +491,7 @@ func (d OpenApiDeps) queryJob(c *gin.Context) {
 	}
 	out := make([]JobInfoDTO, 0, len(jobs))
 	for i := range jobs {
-		out = append(out, jobToDTO(&jobs[i]))
+		out = append(out, jobToDTOWithExecutor(&jobs[i], d.Executors))
 	}
 	c.JSON(http.StatusOK, ResultOK(out))
 }
@@ -523,6 +559,27 @@ func (d OpenApiDeps) saveJob(c *gin.Context) {
 		if r.CallbackHeaders != nil {
 			fields["callback_headers"] = map[string]string(*r.CallbackHeaders)
 		}
+		if r.ExecutorType != nil {
+			fields["execute_type"] = strings.TrimSpace(*r.ExecutorType)
+		}
+		if r.ExecutorConfig != nil {
+			fields["executor_config"] = *r.ExecutorConfig
+		}
+		if r.MaxWaitSeconds != nil {
+			fields["max_wait_seconds"] = *r.MaxWaitSeconds
+		}
+		if r.RetryIntervalSec != nil {
+			fields["retry_interval_sec"] = *r.RetryIntervalSec
+		}
+		if r.RetryJitter != nil {
+			fields["retry_jitter"] = *r.RetryJitter
+		}
+		if r.RetryMaxBackoffSec != nil {
+			fields["retry_max_backoff_sec"] = *r.RetryMaxBackoffSec
+		}
+		if r.DefaultPriority != nil {
+			fields["default_priority"] = *r.DefaultPriority
+		}
 		if err := d.Jobs.Update(appID, *r.ID, fields); err != nil {
 			c.JSON(http.StatusOK, ResultFail(err.Error()))
 			return
@@ -542,25 +599,39 @@ func (d OpenApiDeps) saveJob(c *gin.Context) {
 		c.JSON(http.StatusOK, ResultFail("提供 timeExpression 时必须同时指定 timeExpressionType"))
 		return
 	}
+	execType := strings.TrimSpace(strOrDefault(r.ExecutorType))
+	if execType == "" {
+		execType = "http"
+	}
 	var opts domain.JobOptions
 	if r.CallbackHeaders != nil && len(*r.CallbackHeaders) > 0 {
 		opts.CallbackHeaders = map[string]string(*r.CallbackHeaders)
 	}
+	if r.RetryJitter != nil {
+		opts.RetryJitter = *r.RetryJitter
+	}
+	if r.RetryMaxBackoffSec != nil {
+		opts.RetryMaxBackoffSec = *r.RetryMaxBackoffSec
+	}
 	job := &domain.Job{
-		AppID: appID, Name: name, ExecuteType: "http",
-		JobParams:      strOrDefault(r.JobParams),
-		Description:    strOrDefault(r.JobDescription),
-		Tag:            strOrDefault(r.Tag),
-		CallbackURL:    strOrDefault(r.CallbackURL),
-		Options:        opts.JSON(),
-		TimeoutSec:     int(int64Val(r.InstanceTimeLimit) / 1000),
-		ScheduleKind:   wireToScheduleKind(timeExprCode(r.TimeExpressionType)),
-		ScheduleExpr:   strOrDefault(r.TimeExpression),
-		StartTime:      msToTimePtr(r.StartTime),
-		EndTime:        msToTimePtr(r.EndTime),
-		MaxConcurrency: intOrDefault(r.Concurrency, 1),
-		RetryCount:     intVal(r.InstanceRetryNum),
-		Enabled:        boolOrDefault(r.Enable, true),
+		AppID: appID, Name: name, ExecuteType: execType,
+		ExecutorConfig:   strOrDefault(r.ExecutorConfig),
+		JobParams:        strOrDefault(r.JobParams),
+		Description:      strOrDefault(r.JobDescription),
+		Tag:              strOrDefault(r.Tag),
+		CallbackURL:      strOrDefault(r.CallbackURL),
+		Options:          opts.JSON(),
+		TimeoutSec:       int(int64Val(r.InstanceTimeLimit) / 1000),
+		ScheduleKind:     wireToScheduleKind(timeExprCode(r.TimeExpressionType)),
+		ScheduleExpr:     strOrDefault(r.TimeExpression),
+		StartTime:        msToTimePtr(r.StartTime),
+		EndTime:          msToTimePtr(r.EndTime),
+		MaxConcurrency:   intOrDefault(r.Concurrency, 1),
+		MaxWaitSeconds:   intVal(r.MaxWaitSeconds),
+		RetryCount:       intVal(r.InstanceRetryNum),
+		RetryIntervalSec: intVal(r.RetryIntervalSec),
+		DefaultPriority:  intVal(r.DefaultPriority),
+		Enabled:          boolOrDefault(r.Enable, true),
 	}
 	if err := d.Jobs.Create(job); err != nil {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
@@ -570,20 +641,14 @@ func (d OpenApiDeps) saveJob(c *gin.Context) {
 }
 
 func (d OpenApiDeps) copyJob(c *gin.Context) {
-	src, err := d.jobBelongToApp(formInt64(c, "jobId"), appIDFrom(c, nil))
-	if err != nil {
-		c.JSON(http.StatusOK, ResultFail(err.Error()))
+	appID := appIDFrom(c, nil)
+	jobID := formInt64(c, "jobId")
+	if appID <= 0 || jobID <= 0 {
+		c.JSON(http.StatusOK, ResultFail("appId / jobId 非法"))
 		return
 	}
-	cp := *src
-	cp.ID = 0
-	cp.Name = src.Name + "-copy"
-	cp.NextRunTime = nil
-	cp.FromID = ""
-	cp.FromType = ""
-	cp.CreatedAt = time.Time{}
-	cp.UpdatedAt = time.Time{}
-	if err := d.Jobs.Create(&cp); err != nil {
+	cp, err := d.Jobs.Copy(appID, jobID)
+	if err != nil {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
 		return
 	}
@@ -596,7 +661,7 @@ func (d OpenApiDeps) exportJob(c *gin.Context) {
 		c.JSON(http.StatusOK, ResultFail(err.Error()))
 		return
 	}
-	dto := jobToDTO(job)
+	dto := jobToDTOWithExecutor(job, d.Executors)
 	// 对齐 SaveJobInfoRequest 形状(枚举用 PowerJob 名称,便于回灌 saveJob)
 	out := gin.H{
 		"id":                 dto.ID,
@@ -612,6 +677,36 @@ func (d OpenApiDeps) exportJob(c *gin.Context) {
 		"instanceRetryNum":   dto.InstanceRetryNum,
 		"enable":             dto.Status == 1,
 		"tag":                dto.Tag,
+	}
+	if dto.JobDescription != "" {
+		out["jobDescription"] = dto.JobDescription
+	}
+	if dto.StartTime > 0 {
+		out["startTime"] = dto.StartTime
+	}
+	if dto.EndTime > 0 {
+		out["endTime"] = dto.EndTime
+	}
+	if dto.ExecutorType != "" {
+		out["executorType"] = dto.ExecutorType
+	}
+	if dto.ExecutorConfig != "" {
+		out["executorConfig"] = dto.ExecutorConfig
+	}
+	if dto.MaxWaitSeconds > 0 {
+		out["maxWaitSeconds"] = dto.MaxWaitSeconds
+	}
+	if dto.RetryIntervalSec > 0 {
+		out["retryIntervalSec"] = dto.RetryIntervalSec
+	}
+	if dto.RetryJitter != "" {
+		out["retryJitter"] = dto.RetryJitter
+	}
+	if dto.RetryMaxBackoffSec > 0 {
+		out["retryMaxBackoffSec"] = dto.RetryMaxBackoffSec
+	}
+	if dto.DefaultPriority != 0 {
+		out["defaultPriority"] = dto.DefaultPriority
 	}
 	if dto.CallbackURL != "" {
 		out["callbackUrl"] = dto.CallbackURL

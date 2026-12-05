@@ -470,6 +470,33 @@ func (s *JobService) Get(appID, id int64) (*domain.Job, error) {
 	return j, nil
 }
 
+// Copy 复制任务（校验归属，解密原执行器配置并在 Create 内重新校验、新 nonce 加密落盘）。
+func (s *JobService) Copy(appID, id int64) (*domain.Job, error) {
+	src, err := s.Get(appID, id)
+	if err != nil {
+		return nil, err
+	}
+	cp := *src
+	cp.ID = 0
+	cp.Name = src.Name + "-copy"
+	cp.NextRunTime = nil
+	cp.FromID = ""
+	cp.FromType = ""
+	cp.CreatedAt = time.Time{}
+	cp.UpdatedAt = time.Time{}
+	if s.executors != nil && src.ExecutorConfig != "" {
+		plain, err := s.executors.OpenConfig(src.ExecutorConfig)
+		if err != nil {
+			return nil, fmt.Errorf("%w: 读取原任务执行器配置失败: %v", ErrJobValidate, err)
+		}
+		cp.ExecutorConfig = plain
+	}
+	if err := s.Create(&cp); err != nil {
+		return nil, err
+	}
+	return &cp, nil
+}
+
 func (s *JobService) List(appID int64, page, size int) ([]domain.Job, int64, error) {
 	return s.st.Job.List(appID, page, size)
 }
