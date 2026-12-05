@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { PAGE_SIZE, compactObject, formatTime } from '../lib';
 import { formatScheduleExpr, isAutoKind, scheduleExprFromForm, scheduleKindOptions } from '../schedule';
-import type { JobCreateValues, JobUpdateValues, JobView } from '../types';
+import type { ExecutorMeta, JobCreateValues, JobUpdateValues, JobView } from '../types';
 import AppGate from './AppGate';
 import ImportPowerJobModal from './ImportPowerJobModal';
 import JobDetailDrawer from './JobDetailDrawer';
@@ -30,8 +30,24 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
     const [editingJob, setEditingJob] = useState<JobView>();
     const [detailJob, setDetailJob] = useState<JobView>();
     const [importOpen, setImportOpen] = useState(false);
+    const [executors, setExecutors] = useState<ExecutorMeta[]>([]);
     const loadSeqRef = useRef(0);
     const allSeqRef = useRef(0);
+
+    useEffect(() => {
+        let cancelled = false;
+        api.executors
+            .list()
+            .then((list) => {
+                if (!cancelled && Array.isArray(list)) setExecutors(list);
+            })
+            .catch(() => {
+                // 获取执行器元数据失败时静默降级为默认 http
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, []);
 
     const load = async (p = page, s = size, targetAppId = props.appId) => {
         if (!targetAppId) return;
@@ -87,7 +103,10 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
     const openCreate = () => {
         setEditingJob(undefined);
         form.resetFields();
+        const httpMeta = executors.find((e) => e.type === 'http');
         form.setFieldsValue({
+            execute_type: 'http',
+            executor_config: httpMeta?.config_required ? (httpMeta.config_template || '') : '',
             schedule_kind: 'api',
             timeout_sec: 30,
             retry_count: 0,
@@ -107,6 +126,8 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
         const headerList = Object.entries(job.callback_headers || {}).map(([key, value]) => ({ key, value }));
         form.setFieldsValue({
             ...job,
+            execute_type: job.execute_type || 'http',
+            executor_config: job.executor_config || '',
             callback_header_list: headerList,
             run_at: job.schedule_kind === 'run_at' && job.schedule_expr ? dayjs(job.schedule_expr) : undefined,
             start_time: job.start_time ? dayjs(job.start_time) : undefined,
@@ -135,13 +156,16 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
             const k = (item?.key || '').trim();
             if (k) callbackHeaders[k] = item?.value ?? '';
         }
+        const executeType = typeof raw.execute_type === 'string' && raw.execute_type ? raw.execute_type : 'http';
+        const execMeta = executors.find((e) => e.type === executeType);
+        const rawExecConfig = typeof raw.executor_config === 'string' ? raw.executor_config : '';
         const values: Record<string, unknown> = compactObject({
             name: typeof raw.name === 'string' ? raw.name.trim() : raw.name,
             description: raw.description,
             schedule_kind: kind,
             schedule_expr: expr,
             job_params: raw.job_params,
-            tag: raw.tag,
+            tag: executeType === 'http' ? raw.tag : undefined,
             timeout_sec: raw.timeout_sec,
             max_concurrency: raw.max_concurrency,
             max_wait_seconds: raw.max_wait_seconds,
@@ -159,7 +183,7 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
             // 编辑态允许清空可选字符串/调度表达式,以及把数值字段重置回 0
             values.description = raw.description ?? '';
             values.job_params = raw.job_params ?? '';
-            values.tag = raw.tag ?? '';
+            values.tag = executeType === 'http' ? (raw.tag ?? '') : '';
             values.schedule_expr = kind === 'api' ? '' : (expr ?? '');
             values.callback_url = raw.callback_url ?? '';
             values.retry_jitter = raw.retry_jitter ?? '';
@@ -170,8 +194,23 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
             values.retry_interval_sec = raw.retry_interval_sec ?? 0;
             values.retry_max_backoff_sec = raw.retry_max_backoff_sec ?? 0;
             values.default_priority = raw.default_priority ?? 0;
-        } else if (Object.keys(callbackHeaders).length > 0) {
-            values.callback_headers = callbackHeaders;
+            // 仅当执行器类型或配置发生变化时才携带对应字段，避免仅修改普通字段时误触配置覆盖
+            const oldType = editingJob.execute_type || 'http';
+            const oldConfig = editingJob.executor_config || '';
+            const typeChanged = executeType !== oldType;
+            const configChanged = rawExecConfig !== oldConfig;
+            if (typeChanged) {
+                values.execute_type = executeType;
+                values.executor_config = execMeta?.config_required || rawExecConfig.trim() !== '' ? rawExecConfig : '';
+            } else if (configChanged) {
+                values.executor_config = rawExecConfig;
+            }
+        } else {
+            values.execute_type = executeType;
+            values.executor_config = execMeta?.config_required || rawExecConfig.trim() !== '' ? rawExecConfig : '';
+            if (Object.keys(callbackHeaders).length > 0) {
+                values.callback_headers = callbackHeaders;
+            }
         }
         setSubmitting(true);
         try {
@@ -216,6 +255,20 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
     const enabledCount = allJobs.filter((j) => j.enabled).length;
     const autoCount = allJobs.filter((j) => j.schedule_kind && isAutoKind(j.schedule_kind)).length;
 
+    const renderExecutorTag = (executeType?: string) => {
+        const type = executeType || 'http';
+        const meta = executors.find((e) => e.type === type);
+        const tag =
+            type === 'aliyun_fc' ? (
+                <Tag color="blue" style={{ fontWeight: 500 }}>阿里云 FC</Tag>
+            ) : type === 'http' ? (
+                <Tag style={{ fontWeight: 500 }}>HTTP</Tag>
+            ) : (
+                <Tag color="purple" style={{ fontWeight: 500 }}>{meta?.display_name || type}</Tag>
+            );
+        return meta?.display_name ? <Tooltip title={meta.display_name}>{tag}</Tooltip> : tag;
+    };
+
     const columns: ColumnsType<JobView> = [
         {
             title: '任务',
@@ -228,6 +281,12 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
                     <Text type="secondary" style={{ fontSize: 12 }}>ID {record.id}</Text>
                 </Space>
             ),
+        },
+        {
+            title: '执行器',
+            dataIndex: 'execute_type',
+            width: 130,
+            render: (value?: string) => renderExecutorTag(value),
         },
         {
             title: '调度',
@@ -329,8 +388,16 @@ export default function JobsView(props: { appId?: number; isAdmin?: boolean; onE
                     }}
                 />
             </SectionCard>
-            <JobModal open={modalOpen} confirmLoading={submitting} editingJob={editingJob} form={form} onCancel={() => setModalOpen(false)} onOk={submit} />
-            <JobDetailDrawer job={detailJob} onClose={() => setDetailJob(undefined)} />
+            <JobModal
+                open={modalOpen}
+                confirmLoading={submitting}
+                editingJob={editingJob}
+                executors={executors}
+                form={form}
+                onCancel={() => setModalOpen(false)}
+                onOk={submit}
+            />
+            <JobDetailDrawer job={detailJob} executors={executors} onClose={() => setDetailJob(undefined)} />
             <ImportPowerJobModal
                 open={importOpen}
                 appId={props.appId}

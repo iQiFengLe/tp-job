@@ -76,6 +76,16 @@ export interface AppUpdateValues {
   status?: number;
 }
 
+// ===== 执行器 =====
+
+export interface ExecutorMeta {
+  type: string;
+  display_name: string;
+  description: string;
+  config_required: boolean;
+  config_template: string;
+}
+
 // ===== Job =====
 
 export type ScheduleKind = 'cron' | 'fix_rate' | 'fix_delay' | 'delay' | 'run_at' | 'api';
@@ -86,6 +96,7 @@ export interface JobView {
   name: string;
   description?: string;
   execute_type?: string;
+  executor_config?: string;
   job_params?: string;
   tag?: string;
   timeout_sec?: number;
@@ -141,6 +152,8 @@ export interface ImportPowerJobResp {
 export interface JobCreateValues {
   name: string;
   description?: string;
+  execute_type?: string;
+  executor_config?: string;
   schedule_kind: ScheduleKind;
   schedule_expr?: string;
   job_params?: string;

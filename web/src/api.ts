@@ -6,6 +6,7 @@ import type {
   AppCreateValues,
   AppUpdateValues,
   AppView,
+  ExecutorMeta,
   ImportPowerJobReq,
   ImportPowerJobResp,
   InstanceStats,
@@ -174,5 +175,9 @@ export const api = {
   workers: {
     list: (appId: number) =>
       request<{ list: WorkerView[]; count: number }>(`/api/apps/${appId}/workers`),
+  },
+
+  executors: {
+    list: () => request<ExecutorMeta[]>('/api/executors'),
   },
 };
