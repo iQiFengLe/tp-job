@@ -1,6 +1,7 @@
 package dservice
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -26,10 +27,16 @@ type InstanceService struct {
 	sch       *dispatch.Scheduler
 	il        *instancelog.Logger
 	cbBuilder dispatch.CallbackBuilder
+	executors domain.ExecutorManager
 }
 
 func NewInstanceService(st *repository.Store, sch *dispatch.Scheduler, il *instancelog.Logger, cbBuilder dispatch.CallbackBuilder) *InstanceService {
 	return &InstanceService{st: st, sch: sch, il: il, cbBuilder: cbBuilder}
+}
+
+// SetExecutors 注入插件化执行器管理器，用于非心跳执行器实例在 Stop/Cancel 时异步终止底层任务。
+func (s *InstanceService) SetExecutors(mgr domain.ExecutorManager) {
+	s.executors = mgr
 }
 
 // ProgressUpdate worker 上报实例进度的参数。
@@ -223,13 +230,14 @@ func (s *InstanceService) Stop(id int64) error {
 	if err != nil {
 		return err
 	}
+	s.sch.ReleaseInFlight(id)
 	if rows > 0 {
 		if ins, e := s.st.Instance.Get(id); e == nil {
 			s.logStatus(ins, "warn", "管理员停止→stopped")
 			s.sch.OnInstanceTerminal(ins)
+			s.stopUnderlyingAsync(ins)
 		}
 	}
-	s.sch.ReleaseInFlight(id)
 	return nil
 }
 
@@ -240,14 +248,46 @@ func (s *InstanceService) Cancel(id int64) error {
 	if err != nil {
 		return err
 	}
+	s.sch.ReleaseInFlight(id)
 	if rows > 0 {
 		if ins, e := s.st.Instance.Get(id); e == nil {
 			s.logStatus(ins, "warn", "管理员取消→canceled")
 			s.sch.OnInstanceTerminal(ins)
+			s.stopUnderlyingAsync(ins)
 		}
 	}
-	s.sch.ReleaseInFlight(id)
 	return nil
+}
+
+// stopUnderlyingAsync 对非心跳执行器的实例异步调用底层 Stop（脱离请求上下文、带 10s 超时），
+// 将执行结果写入实例日志的 CONTROL 事件，避免控制面调用超时阻塞 HTTP 响应。
+func (s *InstanceService) stopUnderlyingAsync(ins *domain.Instance) {
+	if s.executors == nil || ins == nil {
+		return
+	}
+	job, err := s.st.Job.Get(ins.AppID, ins.JobID)
+	if err != nil || job == nil {
+		return
+	}
+	if s.executors.UsesHeartbeatRegistry(job.ExecuteType) {
+		return
+	}
+	jobCopy := *job
+	insCopy := *ins
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				s.logControl(&insCopy, "warn", fmt.Sprintf("停止底层执行器(%s)任务异常(panic): %v", jobCopy.ExecuteType, r))
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.executors.Stop(ctx, &jobCopy, &insCopy); err != nil {
+			s.logControl(&insCopy, "warn", fmt.Sprintf("调用执行器(%s)停止底层任务失败: %v", jobCopy.ExecuteType, err))
+			return
+		}
+		s.logControl(&insCopy, "info", fmt.Sprintf("已通知执行器(%s)终止底层异步任务", jobCopy.ExecuteType))
+	}()
 }
 
 // Retry 立即重试一个 failed/timeout 实例:有重试余力则设 next_retry_time=now 交 RetryPump 重派
@@ -394,6 +434,15 @@ func (s *InstanceService) logStatus(ins *domain.Instance, level, msg string) {
 	}
 	s.il.Append(ins.AppID, ins.ID, ins.RootInstanceID, instancelog.LogEntry{
 		Time: time.Now(), Kind: "STATUS", Level: level, Message: msg,
+	})
+}
+
+func (s *InstanceService) logControl(ins *domain.Instance, level, msg string) {
+	if s.il == nil || ins == nil {
+		return
+	}
+	s.il.Append(ins.AppID, ins.ID, ins.RootInstanceID, instancelog.LogEntry{
+		Time: time.Now(), Kind: "CONTROL", Level: level, Message: msg,
 	})
 }
 

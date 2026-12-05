@@ -17,12 +17,18 @@ import (
 
 // JobService job 业务。
 type JobService struct {
-	st  *repository.Store
-	sch *dispatch.Scheduler
+	st        *repository.Store
+	sch       *dispatch.Scheduler
+	executors domain.ExecutorManager
 }
 
 func NewJobService(st *repository.Store, sch *dispatch.Scheduler) *JobService {
 	return &JobService{st: st, sch: sch}
+}
+
+// SetExecutors 注入插件化执行器管理器，用于校验 execute_type、校验/合并/加密 executor_config。
+func (s *JobService) SetExecutors(mgr domain.ExecutorManager) {
+	s.executors = mgr
 }
 
 // computeNextRun 按 job 当前调度配置推算下次执行时间;disabled 或 api 返回 nil。
@@ -62,8 +68,15 @@ func (s *JobService) Create(job *domain.Job) error {
 	}
 	job.StartTime = normalizeLocalPtr(job.StartTime)
 	job.EndTime = normalizeLocalPtr(job.EndTime)
-	if err := validateJob(job); err != nil {
+	if err := validateJob(job, s.executors); err != nil {
 		return fmt.Errorf("%w: %v", ErrJobValidate, err)
+	}
+	if s.executors != nil {
+		sealed, err := s.executors.PrepareConfig(job.ExecuteType, "", job.ExecutorConfig, false)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrJobValidate, err)
+		}
+		job.ExecutorConfig = sealed
 	}
 	next, err := computeNextRun(job)
 	if err != nil {
@@ -79,7 +92,7 @@ func (s *JobService) Create(job *domain.Job) error {
 	return nil
 }
 
-func validateJob(j *domain.Job) error {
+func validateJob(j *domain.Job, executors domain.ExecutorManager) error {
 	if j.Name == "" {
 		return errors.New("name 不能为空")
 	}
@@ -98,7 +111,11 @@ func validateJob(j *domain.Job) error {
 	if j.ExecuteType == "" {
 		j.ExecuteType = "http"
 	}
-	if j.ExecuteType != "http" {
+	if executors != nil {
+		if !executors.Has(j.ExecuteType) {
+			return fmt.Errorf("非法 execute_type: %s", j.ExecuteType)
+		}
+	} else if j.ExecuteType != "http" {
 		return fmt.Errorf("非法 execute_type: %s", j.ExecuteType)
 	}
 	if j.TimeoutSec < 0 {
@@ -181,6 +198,22 @@ func (s *JobService) Update(appID, id int64, fields map[string]any) error {
 			return fmt.Errorf("%w: %v", ErrJobValidate, err)
 		}
 	}
+	if v, ok := fields["execute_type"]; ok {
+		if _, ok := v.(string); !ok {
+			return fmt.Errorf("%w: execute_type 类型非法", ErrJobValidate)
+		}
+	}
+	_, hasExecCfg := fields["executor_config"]
+	if hasExecCfg {
+		if _, ok := fields["executor_config"].(string); !ok {
+			return fmt.Errorf("%w: executor_config 类型非法", ErrJobValidate)
+		}
+	}
+	origExecuteType := cur.ExecuteType
+	if origExecuteType == "" {
+		origExecuteType = "http"
+	}
+	origStoredConfig := cur.ExecutorConfig
 	// 规范化窗口时间到 time.Local(防 SQLite 混合时区文本比较偏差)
 	for _, tk := range []string{"start_time", "end_time"} {
 		if v, ok := fields[tk]; ok {
@@ -201,11 +234,28 @@ func (s *JobService) Update(appID, id int64, fields map[string]any) error {
 	if !hasScheduleChange(fields) && cur.ScheduleKind == "" {
 		cur.ScheduleKind = "api"
 	}
-	if err := validateJob(cur); err != nil {
+	if err := validateJob(cur, s.executors); err != nil {
 		return fmt.Errorf("%w: %v", ErrJobValidate, err)
 	}
 	if _, ok := fields["execute_type"]; ok {
 		fields["execute_type"] = cur.ExecuteType
+	}
+	if s.executors != nil {
+		sameType := cur.ExecuteType == origExecuteType
+		if hasExecCfg {
+			sealed, err := s.executors.PrepareConfig(cur.ExecuteType, origStoredConfig, cur.ExecutorConfig, sameType)
+			if err != nil {
+				return fmt.Errorf("%w: %v", ErrJobValidate, err)
+			}
+			fields["executor_config"] = sealed
+		} else if !sameType {
+			// 切换执行器类型但未传 executor_config：按空配置校验（需配置的执行器将报错拒绝，不跨类型继承）
+			sealed, err := s.executors.PrepareConfig(cur.ExecuteType, "", "", false)
+			if err != nil {
+				return fmt.Errorf("%w: %v", ErrJobValidate, err)
+			}
+			fields["executor_config"] = sealed
+		}
 	}
 	if _, ok := fields["max_concurrency"]; ok {
 		fields["max_concurrency"] = cur.MaxConcurrency
@@ -307,6 +357,10 @@ func applyJobFields(j *domain.Job, fields map[string]any) {
 		case "execute_type":
 			if s, ok := v.(string); ok {
 				j.ExecuteType = s
+			}
+		case "executor_config":
+			if s, ok := v.(string); ok {
+				j.ExecutorConfig = s
 			}
 		case "job_params":
 			if s, ok := v.(string); ok {
