@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 // 管理员账户已迁出 config(入库 admin_user 表,首次 seed admin/admin123,由 dservice 管)。
 // config 现仅负责:会话 TTL 默认、applyEnv 对非账户配置生效、Validate 的登录限流 release 强制。
@@ -104,4 +108,35 @@ func TestConfigValidateAndNegativeDefaults(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("非法 server.mode 应拒绝启动")
 	}
+}
+
+func TestSecuritySecretKeyEnvOverride(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	yamlContent := "security:\n  secret_key: yaml-secret-key\n"
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("写入临时配置文件失败: %v", err)
+	}
+
+	t.Run("yaml secret_key parsed without env", func(t *testing.T) {
+		t.Setenv("TP_JOB_SECRET_KEY", "")
+		cfg, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load 失败: %v", err)
+		}
+		if cfg.Security.SecretKey != "yaml-secret-key" {
+			t.Fatalf("期望从 YAML 解析出 yaml-secret-key, got %q", cfg.Security.SecretKey)
+		}
+	})
+
+	t.Run("TP_JOB_SECRET_KEY overrides yaml", func(t *testing.T) {
+		t.Setenv("TP_JOB_SECRET_KEY", "env-override-secret")
+		cfg, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load 失败: %v", err)
+		}
+		if cfg.Security.SecretKey != "env-override-secret" {
+			t.Fatalf("期望 TP_JOB_SECRET_KEY 覆盖 YAML, got %q", cfg.Security.SecretKey)
+		}
+	})
 }

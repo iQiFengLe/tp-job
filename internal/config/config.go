@@ -23,6 +23,7 @@ type Config struct {
 	Scheduler Scheduler `yaml:"scheduler"`
 	Worker    Worker    `yaml:"worker"`
 	PowerJob  PowerJob  `yaml:"powerjob"`
+	Security  Security  `yaml:"security"`
 	Pprof     Pprof     `yaml:"pprof"`
 	Debug     Debug     `yaml:"debug"`
 }
@@ -87,6 +88,11 @@ type Worker struct {
 // 统一由 dispatch 调度器处理。
 type PowerJob struct {
 	ServerAddress string `yaml:"server_address"` // /server/acquire 返回值;PowerJob worker 可达的 host:port
+}
+
+// Security 敏感配置落盘加密参数。
+type Security struct {
+	SecretKey string `yaml:"secret_key"` // 用于加密存储 job.executor_config；建议生产环境通过 TP_JOB_SECRET_KEY 注入
 }
 
 // Pprof pprof 诊断端点配置(net/http/pprof,注册到 DefaultServeMux,独立 listener,主 gin 服务卡死时
@@ -157,6 +163,9 @@ func (c *Config) applyEnv() {
 	}
 	if v := os.Getenv("TP_JOB_POWERJOB_SERVER_ADDRESS"); v != "" {
 		c.PowerJob.ServerAddress = v
+	}
+	if v := os.Getenv("TP_JOB_SECRET_KEY"); v != "" {
+		c.Security.SecretKey = v
 	}
 }
 
