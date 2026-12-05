@@ -58,6 +58,7 @@ HTTP 接口文档。设计全貌见 [`design.md`](./design.md),部署/配置见�
 | 新增 / 列出 / 删除 app | ✓ | ✗ |
 | 查看 / 修改 app | ✓(任意) | ✓(仅自己) |
 | job / instance / worker | ✓(切到任意 app) | ✓(仅自己 app) |
+| 执行器元数据 (`/api/executors`) | ✓ | ✓ |
 | import-powerjob | ✓ | ✗ |
 | `/account/*`(自查/改密) | ✓ | ✗ |
 
@@ -205,6 +206,24 @@ SessionAuth,幂等。响应 data:`{logged_out: true}`。
 
 ---
 
+### 执行器 `/api/executors`(SessionAuth)
+
+#### `GET /api/executors`
+
+受 `SessionAuth` 保护,**`admin` 与 `app` 登录角色均可调用**(不走 `AppScope`)。按注册顺序返回服务端可用执行器元数据及带注释 JSON5 配置模板,供管理台动态渲染执行器选择框与配置编辑器。
+
+响应 data `[]ExecutorMeta`:
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `type` | string | 执行器唯一标识(如 `http`、`aliyun_fc`) |
+| `display_name` | string | 管理台展示名称 |
+| `description` | string | 适用场景说明 |
+| `config_required` | bool | 是否必须填写 `executor_config` |
+| `config_template` | string | 带注释的 JSON5 默认配置模板 |
+
+---
+
 ### 任务 `/api/apps/:appId/jobs`(除注明外均 AppScope)
 
 #### `POST /api/apps/:appId/jobs`
@@ -215,7 +234,8 @@ SessionAuth,幂等。响应 data:`{logged_out: true}`。
 |---|---|---|---|
 | `name` | string | — | 必填 |
 | `description` | string | — | |
-| `execute_type` | string | `http` | 当前唯一 |
+| `execute_type` | string | `http` | 已注册执行器类型:`http`(自建 Worker) / `aliyun_fc`(阿里云 FC 3.0 HTTP 异步任务) |
+| `executor_config` | string | — | 执行器任务级 JSON5 配置(`aliyun_fc` 必填,支持注释/单引号/尾逗号;服务端严格校验并在配置 `TP_JOB_SECRET_KEY` 时 AES-256-GCM 加密落盘;新建或跨类型切换禁止传 `"******"` 或空密钥) |
 | `job_params` | string | — | 透传 worker 的任务参数 |
 | `tag` | string | — | worker 选址标签 |
 | `timeout_sec` | int | 0 | 单实例执行超时(reaper 判 timeout) |
@@ -248,6 +268,7 @@ SessionAuth,幂等。响应 data:`{logged_out: true}`。
 |---|---|---|
 | `id`, `app_id` | int64 | |
 | `name`, `description`, `execute_type`, `job_params`, `tag` | string | |
+| `executor_config` | string | 脱敏后的任务级 JSON5 配置(如 `aliyun_fc` 的 `access_key_secret` 统一脱敏为 `"******"`,保留原注释与排版;密钥不匹配时安全降级为占位串,不返 500 也不泄露密文/明文) |
 | `timeout_sec`, `max_concurrency`, `max_wait_seconds` | int | |
 | `retry_count`, `retry_interval_sec`, `retry_max_backoff_sec`, `default_priority` | int | |
 | `retry_jitter` | string | `"min:max"` |
@@ -265,7 +286,7 @@ SessionAuth,幂等。响应 data:`{logged_out: true}`。
 
 #### `PUT /api/apps/:appId/jobs/:id`
 
-请求体 `UpdateJobReq`(全指针,nil=不改;`start_time`/`end_time` <=0 清空,>0 设值)。字段同 CreateJobReq 的指针版。响应 data:`{id}`。
+请求体 `UpdateJobReq`(全指针,nil=不改;`start_time`/`end_time` <=0 清空,>0 设值)。字段同 CreateJobReq 的指针版。更新非执行器字段且不传 `executor_config` 时完整保留 DB 原配置与密钥;同执行器类型更新时敏感字段保留 `"******"` 或留空自动继承原真实密钥;跨类型切换执行器时不继承旧密钥。响应 data:`{id}`。
 
 #### `DELETE /api/apps/:appId/jobs/:id`
 
@@ -337,7 +358,7 @@ curl -XPOST 'http://127.0.0.1:8080/api/apps/1/jobs/1/trigger?priority=5&instance
 
 #### `POST /api/apps/:appId/instances/:iid/stop`
 
-标记 `stopped` + 释放并发槽。响应 data:`{id}`。
+标记 `stopped` + 释放并发槽。对非心跳型执行器(如 `aliyun_fc`),终态落库后会异步调用底层执行器 `Stop`(如 FC 3.0 `StopAsyncTask`)终止运行中任务并将结果写入实例 `CONTROL` 日志。响应 data:`{id}`。
 
 #### `POST /api/apps/:appId/instances/:iid/retry`
 

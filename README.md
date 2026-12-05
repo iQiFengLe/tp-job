@@ -9,8 +9,8 @@
 → worker 回报状态推进终态 → reaper / RetryPump 兜底。默认 SQLite(纯 Go 驱动,无 CGO,静态二进制),
 可一行切 MySQL。前端管理台 `//go:embed` 编译进单二进制。
 
-- **统一执行模型**:服务端选 worker 异步派发,worker 回报。砍掉用户自定义 webhook URL/headers/body。
-- **两种 worker 接入**:`/worker/*`(通用 http,固定 body)/`/server/*`(遵循 PowerJob 协议的自研 http worker)。不支持官方 Java processor,无任何 SDK。
+- **插件化执行器框架**:默认支持自建 Worker(`http`,心跳注册 + 按 Tag/Score 路由)与**阿里云函数计算 FC 3.0**(`aliyun_fc`,HTTP 触发器异步任务 + 纯 Go `ACS3-HMAC-SHA256` 签名控制面 `GetAsyncTask` 主动探活 / `StopAsyncTask` 真停止 + 任务级 JSON5 配置与可选 AES-256-GCM 加密落盘)。
+- **两种自建 worker 接入**:`/worker/*`(通用 http,固定 body)/`/server/*`(遵循 PowerJob 协议的自研 http worker)。不支持官方 Java processor,无任何 SDK。
 - **9 态状态机** + **DB 驱动重试**(重启不丢)+ **reaper 失败转移**(worker 失联/超时)。
 - **实例日志落本地文件**,按 root 实例聚合,呈现一次触发的完整时间线(调度埋点 + worker 上报)。
 - **管理端账户登录**(管理员 admin_user 表 + 应用账户走 app 表)+ 权限矩阵(admin/app 双角色)。
@@ -62,6 +62,9 @@ tp-job/
     ├── workerreg/             # worker 心跳注册表(按 AppID)+ PickFull(tag+score)
     ├── schedtime/             # cron 解析 + 按 ScheduleKind 推算 next_run
     ├── dispatch/              # 统一调度器 + Executor + reaper + RetryPump + 并发槽/排队
+    ├── executor/              # 插件化执行器注册表(Registry) + httpexec / aliyunfc(FC 3.0 驱动与 ACS3 签名)
+    ├── json5util/             # 纯 Go JSON5 解析与 Token 级顶层字段原地替换(保留注释)
+    ├── secretbox/             # AES-256-GCM 敏感配置加密盒("enc:v1:" 前缀,兼容明文)
     ├── dservice/              # 领域服务(App/Job/Instance 业务)
     ├── auth/                  # 会话 store + 登录服务 + SessionAuth/RequireAdmin/AppScope
     ├── wire/                  # 协议层共用 JSON 工具(FlexInt64,兼容多语言 worker 数值字段)
@@ -93,6 +96,7 @@ worker 启动 → 心跳 {appName, workerAddress, systemMetrics, tags} (无 toke
 - **reaper**:扫 `waiting_receive`/`running` 做失败转移——worker 心跳超时(失联)→ `failed`(启动 `worker.warmup_seconds` 宽限内跳过此判定,给重启后 worker 重新注册留时间);`waiting_receive` 超 `receive_timeout_seconds`(worker 收到 `/run` 后迟迟不进入 `running`:繁忙/卡住/上报丢失)→ `failed`;执行超 `TimeoutSec` → `timeout`;均触发重试。后两项是"worker 繁忙但心跳正常、任务卡死"场景的核心兜底。无在线 worker 时(重启/全挂)实例保持 `queued` 退避重派、不判 failed(详见 `docs/design.md` §6.2/§7)。
 - **RetryPump**:扫 `failed`/`timeout` 且 `next_retry_time` 到期,按 `retryIndex+1` 重派(DB 驱动,重启不丢)。
 - **at-least-once**:worker 迟到回报可能与重派实例并存,业务需自行幂等。
+- **阿里云 FC 3.0 执行器(`aliyun_fc`)**:面向长耗时 Serverless 任务(无心跳注册表),通过 FC 3.0 HTTP 触发器异步触发(`x-fc-invocation-type: Async` + `x-fc-async-task-id: <prefix>-<instanceId>`),请求体复用 PowerJob `PowerJobRunReq`,FC 内网回打 `/server/*` 上报状态/进度/日志;Reaper 跳过心跳与 `receive_timeout_seconds`(保护冷启动),改由 `TimeoutSec` + 节流版 `GetAsyncTask` 主动探活(含 `Succeeded` 15s 回调宽限防假阳性、`404` 60s 宽限);重启恢复不按 `worker.timeout_seconds` 误杀长耗时 FC 实例并重建并发槽;手动 `Stop`/`Cancel` 或执行超时异步调 `StopAsyncTask` 真停止。详细设计见 [`docs/superpowers/specs/2026-12-05-aliyun-fc-executor-design.md`](docs/superpowers/specs/2026-12-05-aliyun-fc-executor-design.md)。
 
 ### 状态机(9 态)
 
@@ -177,6 +181,7 @@ payload 为事件瞬间快照。投递语义为**至少一次**(at-least-once):
 | `TP_JOB_DB_DRIVER` | `sqlite` / `mysql` |
 | `TP_JOB_MYSQL_DSN` | mysql DSN |
 | `TP_JOB_POWERJOB_SERVER_ADDRESS` | `/server/acquire` 返回值(PowerJob worker 可达地址) |
+| `TP_JOB_SECRET_KEY` | `security.secret_key`,用于 AES-256-GCM 加密落盘 `job.executor_config`(如阿里云 FC `access_key_secret`);生产强烈建议配置,未配置时明文落盘并打印启动告警 |
 
 > `server.mode` 不支持 env 覆盖(防降级绕过 release 限流强制),仅由 config.yaml 决定;部署需 release 用 `config.release.yaml`。
 > 管理员账户走 admin_user 表(首次启动 seed admin/admin123),不支持 env 注入。
@@ -223,7 +228,8 @@ compose 经 `config.release.yaml` 设 release + 登录限流;镜像内 `//go:emb
 | GET | `/api/auth/me` | 当前会话身份 |
 | POST | `/api/auth/logout` | 注销 |
 | POST/GET/PUT/DELETE | `/api/apps[/:appId]` | app 管理(仅 admin 新增/删除/列出全部) |
-| POST/GET/PUT/DELETE | `/api/apps/:appId/jobs[/:id]` | job CRUD |
+| GET | `/api/executors` | 已注册执行器列表与 JSON5 默认模板(admin/app 均可读) |
+| POST/GET/PUT/DELETE | `/api/apps/:appId/jobs[/:id]` | job CRUD(支持 `execute_type` 与脱敏 `executor_config`) |
 | POST | `/api/apps/:appId/jobs/:id/trigger` | 手动触发 |
 | GET | `/api/apps/:appId/instances` | 实例列表(按 job_id/status 过滤) |
 | GET | `/api/apps/:appId/instances/stats` | 实例统计(按状态分组计数,`hours` 窗口默认 24) |
