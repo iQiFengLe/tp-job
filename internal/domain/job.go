@@ -53,6 +53,10 @@ type Job struct {
 
 	CreatedAt time.Time `gorm:"autoCreateTime" json:"created_at"`
 	UpdatedAt time.Time `gorm:"autoUpdateTime" json:"updated_at"` // 最后更新时间
+
+	// —— 执行器扩展配置(0003 增量列,追加在末尾保持 SQLite/MySQL 列序与 AutoMigrate 一致) ——
+	// 存储 JSON5 原文或密文("enc:v1:...")；json:"-" 防止意外裸序列化泄露密钥，对外展示统一经 SanitizeConfig 脱敏。
+	ExecutorConfig string `gorm:"type:text" json:"-"`
 }
 
 func (Job) TableName() string { return "job" }
