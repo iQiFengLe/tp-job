@@ -34,6 +34,7 @@ import (
 type Scheduler struct {
 	store     *repository.Store
 	executor  domain.Executor
+	executors domain.ExecutorManager // 可选执行器管理器(非 nil 时按 job.ExecuteType 路由驱动;nil 时回退单 executor)
 	il        *instancelog.Logger
 	log       *slog.Logger
 	cbBuilder CallbackBuilder // 实例状态变更回调构造(nil=Noop,走原路径)
@@ -119,6 +120,21 @@ func (s *Scheduler) SetReaperWarmup(d time.Duration) {
 // waiting_receive 直到 success,若执行耗时长于 receiveTimeout 会被误判 failed)。生产不应关闭。
 func (s *Scheduler) SetReceiveTimeout(d time.Duration) {
 	s.receiveTimeout = d
+}
+
+// SetExecutors 注入插件化执行器管理器(生产装配注入含 http/aliyun_fc 的 Registry;
+// 未注入时兼容既有单一 domain.Executor,全部视同心跳型执行器)。
+func (s *Scheduler) SetExecutors(mgr domain.ExecutorManager) {
+	s.executors = mgr
+}
+
+// usesHeartbeat 判断给定执行器类型是否依赖 workerreg 心跳注册表选址与判活。
+// 未配置 executors 时回退 true(兼容旧单执行器路径与现有单元测试)。
+func (s *Scheduler) usesHeartbeat(executeType string) bool {
+	if s.executors == nil {
+		return true
+	}
+	return s.executors.UsesHeartbeatRegistry(executeType)
 }
 
 // inWarmup 是否处于 reaper 启动宽限窗口(warmup 内 stallReason 跳过 worker 失联判定)。
@@ -405,7 +421,7 @@ func (s *Scheduler) execute(ctx context.Context, job *domain.Job, oldNext time.T
 		return
 	}
 	s.appendLog(job, ins, "CREATE", "info", "实例创建")
-	s.bindHeld(ins.ID, job.AppID, job.ID) // 先绑:保证后续任一终态路径能经 ReleaseInFlight 释放
+	s.bindHeldMode(ins.ID, job.AppID, job.ID, s.usesHeartbeat(job.ExecuteType)) // 先绑:保证后续任一终态路径能经 ReleaseInFlight 释放
 
 	// 选后即绑派发:PickWorker → MarkDispatched → Send,任一失败由 dispatchToWorker 统一善后
 	// (UpdateResult failed + 衔接 RetryPump 重试;RetryCount=0 时 scheduleRetry 定格 failed 无副作用,
@@ -628,7 +644,7 @@ func (s *Scheduler) runManualHeld(ctx context.Context, item *manualItem) {
 		s.releaseByJob(item.job.ID)
 		return
 	}
-	s.bindHeld(item.ins.ID, item.job.AppID, item.job.ID)
+	s.bindHeldMode(item.ins.ID, item.job.AppID, item.job.ID, s.usesHeartbeat(item.job.ExecuteType))
 	bound = true
 	// 选后即绑派发(同 execute,详见 dispatchToWorker)。
 	if s.dispatchToWorker(ctx, item.job, item.ins, "手动触发派发") != dispatchNoWorker {
@@ -745,45 +761,81 @@ func (s *Scheduler) RecoverQueued() error {
 // 旧版只标 failed 不衔接重试,导致配了 RetryCount 的 job 在重启窗口内的在飞实例被静默放弃。
 // at-least-once:重派可能与原 worker 的迟到回报并存,业务需幂等。应在 main 启动、RecoverQueued 之前调用。
 func (s *Scheduler) RecoverStaleActive(grace time.Duration) error {
-	// 仅清理"重启前已超 grace"的活跃实例(大概率真失联);近期实例交 reaper 按真实失联(心跳/TimeoutSec)
-	// 判定——避免重启即批量失败转移仍在正常执行的长任务(worker 迟到 success 被终态守护拒绝 → 重复执行)。
-	// grace<=0(配置漏填)用默认 10min,不退回"不限全清"——避免误配静默回退到本次修复要消灭的旧 bug。
+	// 心跳型执行器(http)：仅清理"重启前已超 grace"的活跃实例(大概率真失联)，近期实例交 reaper 判定。
+	// 非心跳型执行器(如 aliyun_fc)：不按 worker.timeout_seconds(grace) 清理！仅当 job.TimeoutSec>0 且已超时
+	// 才做超时转移并异步通知底层 Stop；其余所有在飞实例保留并重建并发槽，启动后由 Reaper 主动探活接管。
+	// grace<=0(配置漏填)用默认 10min,不退回"不限全清"。
 	if grace <= 0 {
 		grace = 10 * time.Minute
 	}
-	olderThan := time.Now().Add(-grace)
-	list, err := s.store.Instance.ListGeneralizedActive(olderThan, s.limit)
+	now := time.Now()
+	olderThan := now.Add(-grace)
+	allActive, err := s.store.Instance.ListGeneralizedActive(time.Time{}, 5000)
 	if err != nil {
 		return err
 	}
-	jobs, err := s.loadJobs(list) // 批量预加载,消除 scheduleRetry 的逐实例 Job.Get
-	if err != nil {
-		return err
-	}
-	for i := range list {
-		ins := list[i]
-		job := jobs[ins.JobID]
-		rows, err := s.store.Instance.UpdateResultWithCallback(ins.ID, domain.StatusFailed, "服务重启前未完成", s.cbBuild(job, domain.StatusFailed))
-		if err != nil {
-			s.log.Error("重启清理实例失败", "instance_id", ins.ID, "err", err)
-			continue
-		}
-		if rows == 0 {
-			continue // 已被并发终结(worker 迟到回报等),不重复 appendLog/scheduleRetry
-		}
-		s.appendLogRaw(&ins, "REAP", "error", "失败转移: 服务重启前未完成")
-		s.scheduleRetry(&ins, job)
-		s.OnInstanceTerminal(&ins)
-	}
-	if n := len(list); n > 0 {
-		s.log.Info("已清理重启前超 grace 的未终结实例(近期实例交 reaper 判定;有余力者由 RetryPump 重派)", "count", n, "grace", grace)
-	}
-	// 为重启前存活(未超 grace)的在飞实例重建内存并发槽,防止重启瞬间串行/限流任务被并发重复派发。
-	surviving, err := s.store.Instance.ListGeneralizedActive(time.Time{}, 5000)
-	if err != nil {
-		s.log.Warn("重建在飞并发槽查询失败", "err", err)
+	if len(allActive) == 0 {
 		return nil
 	}
+	jobs, err := s.loadJobs(allActive) // 批量预加载,消除逐实例 Job.Get
+	if err != nil {
+		return err
+	}
+	cleaned := 0
+	var surviving []domain.Instance
+	for i := range allActive {
+		ins := allActive[i]
+		job := jobs[ins.JobID]
+		usesHB := job == nil || s.usesHeartbeat(job.ExecuteType)
+		if usesHB {
+			if ins.StartTime == nil || ins.StartTime.Before(olderThan) {
+				rows, err := s.store.Instance.UpdateResultWithCallback(ins.ID, domain.StatusFailed, "服务重启前未完成", s.cbBuild(job, domain.StatusFailed))
+				if err != nil {
+					s.log.Error("重启清理实例失败", "instance_id", ins.ID, "err", err)
+					surviving = append(surviving, ins)
+					continue
+				}
+				if rows == 0 {
+					continue // 已被并发终结(worker 迟到回报等),不重复 appendLog/scheduleRetry
+				}
+				cleaned++
+				s.appendLogRaw(&ins, "REAP", "error", "失败转移: 服务重启前未完成")
+				s.scheduleRetry(&ins, job)
+				s.OnInstanceTerminal(&ins)
+				continue
+			}
+			surviving = append(surviving, ins)
+			continue
+		}
+		// 非心跳型执行器：不按 grace 清理，仅检查 job.TimeoutSec 执行超时
+		refTime := ins.TriggerTime
+		if ins.StartTime != nil {
+			refTime = *ins.StartTime
+		}
+		if job.TimeoutSec > 0 && !refTime.IsZero() && now.Sub(refTime) > time.Duration(job.TimeoutSec)*time.Second {
+			reason := "实例执行超时(>" + strconv.Itoa(job.TimeoutSec) + "s)"
+			rows, err := s.store.Instance.UpdateResultWithCallback(ins.ID, domain.StatusTimeout, reason, s.cbBuild(job, domain.StatusTimeout))
+			if err != nil {
+				s.log.Error("重启清理超时实例失败", "instance_id", ins.ID, "err", err)
+				surviving = append(surviving, ins)
+				continue
+			}
+			if rows == 0 {
+				continue
+			}
+			cleaned++
+			s.appendLogRaw(&ins, "REAP", "error", "失败转移(timeout): "+reason)
+			s.scheduleRetry(&ins, job)
+			s.OnInstanceTerminal(&ins)
+			s.stopExecutorAsync(job, &ins, "重启恢复检测执行超时")
+			continue
+		}
+		surviving = append(surviving, ins)
+	}
+	if cleaned > 0 {
+		s.log.Info("已清理重启前超期/超时的未终结实例(存活实例交 reaper 判定;有余力者由 RetryPump 重派)", "count", cleaned, "grace", grace)
+	}
+	// 为重启前存活的在飞实例重建内存并发槽,防止重启瞬间串行/限流任务被并发重复派发。
 	if len(surviving) > 0 {
 		s.slotMu.Lock()
 		for i := range surviving {
@@ -791,7 +843,9 @@ func (s *Scheduler) RecoverStaleActive(grace time.Duration) error {
 			if _, exists := s.held[ins.ID]; exists {
 				continue
 			}
-			s.held[ins.ID] = heldSlot{appID: ins.AppID, jobID: ins.JobID}
+			job := jobs[ins.JobID]
+			usesHB := job == nil || s.usesHeartbeat(job.ExecuteType)
+			s.held[ins.ID] = heldSlot{appID: ins.AppID, jobID: ins.JobID, usesHeartbeat: usesHB}
 			s.slots[ins.JobID]++
 		}
 		s.slotMu.Unlock()
@@ -830,17 +884,25 @@ func (s *Scheduler) releaseByJob(jobID int64) {
 // heldSlot 实例在飞时绑定的槽信息:jobID 用于按 job 释放并发槽(s.slots);appID+addr 用于
 // 按 worker 释放服务端在飞计数(reg.ReleaseInflight,负载感知选址)。addr 在 bindHeld 时留空
 // (此时 worker 尚未选定),派发 Send 成功后由 bindWorkerAddr 回填。
+// usesHeartbeat 标记该实例是否属于心跳型执行器:仅 true 时才写入/释放 workerreg.inflight,
+// 避免非心跳执行器的逻辑地址(如 aliyun-fc://...)污染内存心跳注册表。
 type heldSlot struct {
-	appID int64
-	jobID int64
-	addr  string
+	appID         int64
+	jobID         int64
+	addr          string
+	usesHeartbeat bool
 }
 
-// bindHeld 将"已 tryAcquire 的槽"绑定到实例(不重复 +1,仅记映射),供终态按实例释放。
-// worker 此时未选定(PickWorker 在 dispatchToWorker 内),addr 留空;Send 成功后 bindWorkerAddr 回填。
+// bindHeld 将"已 tryAcquire 的槽"绑定到心跳型实例(兼容既有 3 参测试调用)。
 func (s *Scheduler) bindHeld(insID, appID, jobID int64) {
+	s.bindHeldMode(insID, appID, jobID, true)
+}
+
+// bindHeldMode 将"已 tryAcquire 的槽"绑定到实例(不重复 +1,仅记映射),供终态按实例释放。
+// worker 此时未选定(PickTarget 在 dispatchToWorker 内),addr 留空;Send 成功后 bindWorkerAddr 回填。
+func (s *Scheduler) bindHeldMode(insID, appID, jobID int64, usesHB bool) {
 	s.slotMu.Lock()
-	s.held[insID] = heldSlot{appID: appID, jobID: jobID}
+	s.held[insID] = heldSlot{appID: appID, jobID: jobID, usesHeartbeat: usesHB}
 	s.slotMu.Unlock()
 }
 
@@ -848,7 +910,7 @@ func (s *Scheduler) bindHeld(insID, appID, jobID int64) {
 // addr 为 PickFull 选定、MarkDispatched/Send 使用的原值(与 reg inflight key 一致);appID 从 held 取
 // (bindHeld 时已写入 job.AppID),无需调用方传——避免传错 + 减参数。
 //
-// Acquire 在 slotMu 锁内与 addr 写回原子完成(仅 held 命中时):彻底消除 TOCTOU——若 Acquire 放锁外,
+// Acquire 在 slotMu 锁内与 addr 写回原子完成(仅 held 命中且 usesHeartbeat=true 时):彻底消除 TOCTOU——若 Acquire 放锁外,
 // Unlock 与 Acquire 之间并发 releaseByInstance 会读到已回填的 addr、先 Release(计数 0 no-op)并删 held,
 // 随后本 Acquire 落下成无配对 Release 的 +1 泄漏(实例已终态无人再 Release)。held 未命中(已被并发释放)
 // 则跳过:releaseByInstance 已按"未 Acquire"自洽(此时 addr 仍空未 Release)。锁序 slotMu→reg.mu 单向
@@ -859,7 +921,7 @@ func (s *Scheduler) bindWorkerAddr(insID int64, addr string) {
 	if ok {
 		h.addr = addr
 		s.held[insID] = h
-		if s.reg != nil && addr != "" {
+		if h.usesHeartbeat && s.reg != nil && addr != "" {
 			s.reg.AcquireInflight(h.appID, addr)
 		}
 	}
@@ -879,9 +941,9 @@ func (s *Scheduler) releaseByInstance(insID int64) {
 		}
 	}
 	s.slotMu.Unlock()
-	// worker 在飞计数 -1:仅当派发时 Acquire 过(addr 非空=Send 成功绑过 worker)才 Release。
+	// worker 在飞计数 -1:仅当心跳型执行器且派发时 Acquire 过(addr 非空=Send 成功绑过 worker)才 Release。
 	// reg nil(测试/未 Start)或 addr 空(派发前失败,未绑 worker)跳过,ReleaseInflight 自身亦幂等。
-	if ok && s.reg != nil && h.addr != "" {
+	if ok && h.usesHeartbeat && s.reg != nil && h.addr != "" {
 		s.reg.ReleaseInflight(h.appID, h.addr)
 	}
 	s.notifyWake() // 槽空出:唤醒手动派发器重试排队实例
@@ -932,7 +994,7 @@ func (s *Scheduler) ReleaseJobInFlight(jobID int64) {
 		if h.jobID == jobID {
 			delete(s.held, insID)
 			insIDs = append(insIDs, insID)
-			if h.addr != "" {
+			if h.usesHeartbeat && h.addr != "" {
 				toRelease = append(toRelease, workerRel{appID: h.appID, addr: h.addr})
 			}
 		}
@@ -1081,7 +1143,8 @@ func (s *Scheduler) reapOnce(reg *workerreg.Registry) {
 				s.finalizeReaped(&ins, domain.StatusFailed, "job 不存在,失败转移", nil)
 				continue
 			}
-			if reason, status := s.stallReason(&ins, job, reg, now); reason != "" {
+			usesHB := s.usesHeartbeat(job.ExecuteType)
+			if reason, status := s.stallReason(&ins, job, reg, now, usesHB); reason != "" {
 				s.finalizeReaped(&ins, status, reason, job)
 			}
 		}
@@ -1165,9 +1228,9 @@ func (s *Scheduler) skipOverdueQueued(now time.Time) {
 	}
 }
 
-// finalizeReaped 标记实例终态(failed: worker 失联/未绑定/重启清理;timeout: 执行超 TimeoutSec)
-// + 释放槽 + 调度重试(设 next_retry_time)。job 透传给 scheduleRetry(reaper 路径已 loadJobs,避免
-// 重复 Job.Get);nil 时 scheduleRetry 自查。
+// finalizeReaped 标记实例终态(failed: worker 失联/未绑定/探活失败/重启清理;timeout: 执行超 TimeoutSec;
+// stopped: 底层异步任务已被外部停止) + 释放槽 + 仅对可重试终态调度重试(设 next_retry_time)。
+// 对非心跳执行器的执行超时实例，异步通知底层执行器 Stop 终止仍在计费/运行的远程任务。
 func (s *Scheduler) finalizeReaped(ins *domain.Instance, status, reason string, job *domain.Job) {
 	// payload 用 tx 内 latest 行(含本次写入的 status/result),无需预先内存赋值;job 可能为 nil,
 	// cbBuild→Build 对 nil job 返回 nil(不插回调)。
@@ -1181,25 +1244,87 @@ func (s *Scheduler) finalizeReaped(ins *domain.Instance, status, reason string, 
 	}
 	s.appendLogRaw(ins, "REAP", "error", "失败转移("+status+"): "+reason)
 	s.ReleaseInFlight(ins.ID)
-	s.scheduleRetry(ins, job)
+	// 仅可重试态(failed/timeout)才衔接 RetryPump，避免 stopped(底层外部停止)被设置重试时间。
+	if domain.StatusRetryable(status) {
+		s.scheduleRetry(ins, job)
+	}
 	s.OnInstanceTerminal(ins)
+	if status == domain.StatusTimeout && job != nil && s.executors != nil && !s.usesHeartbeat(job.ExecuteType) {
+		s.stopExecutorAsync(job, ins, "执行超时")
+	}
+}
+
+// stopExecutorAsync 异步调用非心跳执行器的 Stop 终止远程运行中任务(带 10s 超时并纳入 wg 跟踪)。
+func (s *Scheduler) stopExecutorAsync(job *domain.Job, ins *domain.Instance, reason string) {
+	if s.executors == nil || job == nil || ins == nil {
+		return
+	}
+	jobCopy := *job
+	insCopy := *ins
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				s.log.Error("异步停止底层执行任务 panic", "instance_id", insCopy.ID, "panic", r)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.executors.Stop(ctx, &jobCopy, &insCopy); err != nil {
+			s.log.Warn("停止底层执行任务失败", "instance_id", insCopy.ID, "execute_type", jobCopy.ExecuteType, "reason", reason, "err", err)
+			s.appendLogRaw(&insCopy, "CONTROL", "warn", reason+"触发停止底层任务失败: "+err.Error())
+			return
+		}
+		s.appendLogRaw(&insCopy, "CONTROL", "info", reason+"已通知底层执行器停止任务")
+	}()
 }
 
 // stallReason 判定实例是否卡死。返回 (卡死原因, 应置终态);reason 空串=未卡死(status 亦为空)。
-// 终态取值:worker 未绑定/失联 → failed;执行超时 → timeout。
-//
-// 兜底优先级:worker 未绑定 → worker 失联 → 执行超时。执行超时仅在 job.TimeoutSec>0 时生效:
-// TimeoutSec=0 表示"不限执行时长"(长任务语义),此时若 worker 持续心跳(在线)却永不推进,
-// 实例会停在 waiting_receive/running 不被回收——故生产强烈建议为 job 配置合理的 TimeoutSec,
-// 否则唯一能兜底的只有 worker 心跳真的停掉(失联判定)或服务重启(start_time 超 grace 后
-// RecoverStaleActive 清理)。grace 内的这类卡死实例会滞留到 start_time 超 grace 的下次重启。
-func (s *Scheduler) stallReason(ins *domain.Instance, job *domain.Job, reg *workerreg.Registry, now time.Time) (reason, status string) {
+// 按 usesHB 分流:
+//   - 心跳型(http): worker 未绑定 → worker 失联 → waiting_receive 接收超时 → 执行超时(TimeoutSec)
+//   - 非心跳型(aliyun_fc): 跳过心跳与 receiveTimeout(保护冷启动)，优先级 1 执行超时(TimeoutSec) → 优先级 2 ProbeInstance 主动探活
+func (s *Scheduler) stallReason(ins *domain.Instance, job *domain.Job, reg *workerreg.Registry, now time.Time, usesHB bool) (reason, status string) {
 	if ins.WorkerAddress == "" {
 		// 选后即绑后,正常派发不会出现「已派发态却无 worker 绑定」:MarkDispatched 先写 worker_address
 		// 再置 waiting_receive。命中此分支必为异常(worker 对未绑定实例乱回报 / SetStatus / 迁移脏数据),
 		// 应立即回收(→ reaper failed → scheduleRetry)。不再给 30s 宽限:它既兜不住崩溃恢复
 		// (RecoverStaleActive 在重启时接管,此时 TriggerTime 已远超窗口),反而延迟真正卡死实例的检测。
 		return "实例缺少 worker 绑定", domain.StatusFailed
+	}
+	refTime := ins.TriggerTime
+	if ins.StartTime != nil {
+		refTime = *ins.StartTime
+	}
+	if !usesHB {
+		// 非心跳型执行器：跳过 reg.IsOnline 与 receiveTimeout（保护镜像冷启动排队），
+		// 优先级 1：执行超时（job.TimeoutSec > 0）
+		if job.TimeoutSec > 0 && !refTime.IsZero() {
+			if now.Sub(refTime) > time.Duration(job.TimeoutSec)*time.Second {
+				return "实例执行超时(>" + strconv.Itoa(job.TimeoutSec) + "s)", domain.StatusTimeout
+			}
+		}
+		// 优先级 2：主动探活（ProbeInstance）
+		if s.executors != nil {
+			probeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			res := s.executors.ProbeInstance(probeCtx, job, ins)
+			cancel()
+			switch res.State {
+			case domain.ProbeFailed:
+				r := strings.TrimSpace(res.Reason)
+				if r == "" {
+					r = "执行器探活判定任务失败"
+				}
+				return r, domain.StatusFailed
+			case domain.ProbeStopped:
+				r := strings.TrimSpace(res.Reason)
+				if r == "" {
+					r = "底层执行任务已被外部停止"
+				}
+				return r, domain.StatusStopped
+			}
+		}
+		return "", ""
 	}
 	// warmup 守卫:服务重启后 workerreg 是空的,worker 需一个心跳周期才重新注册——此期间 IsOnline 必为
 	// false,若直接判失联会误杀所有"重启前在飞"的正常实例(worker 迟到 success 被终态守护拒绝 → 重复执行)。
@@ -1213,10 +1338,6 @@ func (s *Scheduler) stallReason(ins *domain.Instance, job *domain.Job, reg *work
 	// running 已确认 worker 在执行,走下面的执行超时(TimeoutSec)。warmup 内跳过(同失联判定,避免重启
 	// 误杀:重启后 worker 可能正补报重启前 pending 的 running)。receiveTimeout<=0 关闭(兼容不报 running 的旧 worker)。
 	// 这是"worker 繁忙但心跳正常"卡死场景的核心兜底:不再干等满整个 TimeoutSec,超 receiveTimeout 即 failed 重派。
-	refTime := ins.TriggerTime
-	if ins.StartTime != nil {
-		refTime = *ins.StartTime
-	}
 	if !s.inWarmup(now) && ins.Status == domain.StatusWaitingReceive &&
 		s.receiveTimeout > 0 && !refTime.IsZero() &&
 		now.Sub(refTime) > s.receiveTimeout {
@@ -1321,7 +1442,7 @@ func (s *Scheduler) retryInstance(ctx context.Context, job *domain.Job, orig *do
 	}
 	s.appendLogRaw(retryIns, "RETRY", "info",
 		"重试派发 retry_index="+strconv.Itoa(retryIns.RetryIndex)+" (from "+strconv.FormatInt(orig.ID, 10)+")")
-	s.bindHeld(retryIns.ID, job.AppID, job.ID)
+	s.bindHeldMode(retryIns.ID, job.AppID, job.ID, s.usesHeartbeat(job.ExecuteType))
 	// 异步派发(同 execute/manual):慢/挂起 worker 不阻塞 retryOnce 单轮;关闭期纳入 wg 跟踪。
 	// panic 时释放该实例绑定的槽(同 execute 兜底)。
 	s.goTrack(func() {
@@ -1471,13 +1592,32 @@ const noWorkerBackoff = 1 * time.Second
 // prefix 标识来源(「派发」/「手动触发派发」/「重试派发」),用于日志文案。
 // RetryCount=0 时 failDispatch 内 scheduleRetry 定格 failed 无副作用,故对不重试的 job 行为不变。
 func (s *Scheduler) dispatchToWorker(ctx context.Context, job *domain.Job, ins *domain.Instance, prefix string) dispatchOutcome {
-	addr, protocol, ok := s.executor.PickWorker(job, ins)
+	var (
+		addr     string
+		protocol string
+		ok       bool
+		usesHB   = true
+	)
+	if s.executors != nil {
+		if !s.executors.Has(job.ExecuteType) {
+			s.failDispatch(ins, job, prefix, "未知执行器类型: "+job.ExecuteType)
+			return dispatchFailed
+		}
+		usesHB = s.executors.UsesHeartbeatRegistry(job.ExecuteType)
+		addr, protocol, ok = s.executors.PickTarget(job, ins)
+	} else {
+		addr, protocol, ok = s.executor.PickWorker(job, ins)
+	}
 	if !ok {
-		if s.reg != nil && !s.reg.HasOnlineWorker(job.AppID) {
+		if usesHB && s.reg != nil && !s.reg.HasOnlineWorker(job.AppID) {
 			s.appendLogRaw(ins, "STATUS", "info", prefix+"暂无在线 worker,退避后重试派发(实例保持 queued)")
 			return dispatchNoWorker
 		}
-		s.failDispatch(ins, job, prefix, "无可用 worker(tag 不匹配或全部离线)")
+		reason := "无可用 worker(tag 不匹配或全部离线)"
+		if !usesHB {
+			reason = "执行器选址失败(请检查执行器配置或配置解密密钥)"
+		}
+		s.failDispatch(ins, job, prefix, reason)
 		return dispatchFailed
 	}
 	// payload 用 tx 内 latest 行(MarkDispatched 已写 worker_address),无需预先内存赋值。
@@ -1497,17 +1637,23 @@ func (s *Scheduler) dispatchToWorker(ctx context.Context, job *domain.Job, ins *
 		return dispatchFailed
 	}
 	s.appendLogRaw(ins, "DISPATCH", "info", prefix+"到 worker "+addr)
-	if err := s.executor.Send(ctx, addr, protocol, job, ins); err != nil {
+	var sendErr error
+	if s.executors != nil {
+		sendErr = s.executors.Send(ctx, addr, protocol, job, ins)
+	} else {
+		sendErr = s.executor.Send(ctx, addr, protocol, job, ins)
+	}
+	if sendErr != nil {
 		if ctx.Err() != nil {
 			// 优雅关闭取消了在飞派发:不把实例误标 failed/消耗重试,交由重启后 reaper/恢复接管。
 			s.releaseByInstance(ins.ID)
 			return dispatchFailed
 		}
-		s.failDispatch(ins, job, prefix, err.Error())
+		s.failDispatch(ins, job, prefix, sendErr.Error())
 		return dispatchFailed
 	}
-	// 派发成功:回填 worker 地址 + Acquire 在飞计数(PickFull 据此负载感知选址,下次优先选空闲 worker,
-	// 避免重试/重派反复打到同一繁忙 worker)。
+	// 派发成功:回填 worker 地址 + 心跳型执行器 Acquire 在飞计数(PickFull 据此负载感知选址,下次优先选空闲 worker,
+	// 避免重试/重派反复打到同一繁忙 worker);非心跳型不写 workerreg.inflight。
 	s.bindWorkerAddr(ins.ID, addr)
 	return dispatchOK
 }
